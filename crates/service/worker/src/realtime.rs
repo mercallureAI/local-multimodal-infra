@@ -125,4 +125,11 @@ async fn serve_realtime(runtime: Arc<RuntimeManager>, models: CascadeModels, soc
         abort.abort();
         tracing::debug!("realtime writer did not finish; socket dropped");
     }
+    // A voice session frees hundreds of MiB (audio buffers, its VAD and
+    // keyword spotter, streamed TTS) that malloc would keep. The aborted
+    // tasks drop their state when next polled, so give them a moment.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        local_runtime::release_free_heap("realtime session ended");
+    });
 }

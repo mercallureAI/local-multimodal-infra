@@ -58,8 +58,10 @@ use std::{
 };
 use tokio::sync::{mpsc, Mutex, Semaphore};
 
+mod heap;
 pub mod recent;
 
+pub use heap::release_free_heap;
 pub use recent::InferenceRecord;
 
 pub const DEFAULT_IDLE_UNLOAD_INTERVAL: Duration = Duration::from_secs(1);
@@ -465,7 +467,12 @@ impl RuntimeManager {
         drop(loaded);
         // ORT session destruction can be expensive. Never perform it while the
         // global slot-map lock is held.
+        let unloaded = !removed.is_empty();
         drop(removed);
+        if unloaded {
+            // What the unloaded sessions freed stays in malloc's arenas otherwise.
+            release_free_heap("model unloaded");
+        }
         self.note_memory_pressure_policy();
         Ok(())
     }

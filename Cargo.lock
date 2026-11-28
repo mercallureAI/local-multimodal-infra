@@ -1823,6 +1823,7 @@ name = "local-runtime"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "libc",
  "local-adapter-depth-anything-v2",
  "local-adapter-e5-embedding",
  "local-adapter-fun-asr-nano",

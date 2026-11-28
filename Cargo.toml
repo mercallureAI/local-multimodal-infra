@@ -25,6 +25,8 @@ hound = "3.5"
 hmac = "0.12"
 # WebP and GIF (first frame) for images sent to /v1/moderations.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp", "gif"] }
+# malloc_trim: freed heap back to the OS (local-runtime heap.rs).
+libc = "0.2"
 ndarray = "0.15"
 ort = { version = "2.0.0-rc.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
