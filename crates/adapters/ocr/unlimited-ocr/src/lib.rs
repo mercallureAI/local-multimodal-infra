@@ -23,6 +23,7 @@
 
 mod artifacts;
 mod preprocess;
+mod repetition;
 mod sequence;
 
 pub use artifacts::{PackageManifest, PackageRuntime, UnlimitedOcrArtifacts};
@@ -36,6 +37,7 @@ use local_backend_ort::{
 };
 use local_core::{
     FileRef, InferenceInput, InferenceOutput, ModelSpec, OcrDocument, OcrDocumentText,
+    OcrVisionMode,
 };
 use local_error::{InfraError, Result};
 use std::collections::VecDeque;
@@ -59,6 +61,10 @@ pub const DEFAULT_MAX_REQUEST_PAGES: usize = 256;
 pub const PREFILL_CHUNK: usize = 1024;
 /// `0` turns the CUDA graph decode off (the spec's `cuda_graph`).
 pub const CUDA_GRAPH_ENV: &str = "LOCAL_UNLIMITED_OCR_CUDA_GRAPH";
+/// Generated tokens between two repetition checks of a row.
+const LOOP_CHECK_EVERY: usize = 16;
+/// Tiles per run of the tile vision graph (bounds its activations).
+const TILES_PER_RUN: usize = 4;
 /// Decode sessions (one per bucket) kept loaded.
 const GRAPH_DECODERS: usize = 3;
 /// In the error for an int8 package without CUDA; the smoke scripts match it.
@@ -95,6 +101,10 @@ pub struct DocumentOutput {
     pub pages: Vec<String>,
     pub generated_tokens: usize,
     pub finish: Finish,
+    /// Read with gundam tiles (else base mode).
+    pub gundam: bool,
+    /// Read again in gundam mode after base mode looped.
+    pub retried: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +117,8 @@ pub struct Settings {
     pub max_page_tokens: usize,
     /// Decode as CUDA graphs of bucketed static shapes.
     pub cuda_graph: bool,
+    /// `vision_mode` of requests that leave it `auto` (the spec's).
+    pub vision_mode: OcrVisionMode,
 }
 
 #[derive(Debug)]
@@ -120,6 +132,10 @@ pub struct UnlimitedOcrAdapter {
     /// the graphs (they then take embeddings instead of token ids).
     embeddings: Option<Vec<half::f16>>,
     settings: Settings,
+    /// Which tokens carry text (the repetition guard skips the others).
+    token_classes: repetition::TokenClasses,
+    /// Gundam tiles: the tile graph and the row-end feature.
+    vision_tile: Option<(OrtSession, Vec<f32>)>,
     /// For the decode sessions loaded later (bucket shapes, CUDA graphs).
     backend: OrtBackend,
     cache: Option<KvCache>,
@@ -131,8 +147,9 @@ pub struct UnlimitedOcrAdapter {
     graph_decoders: Vec<GraphDecoder>,
     last_timings: OcrTimings,
     /// Device weights of the LLM sessions: must outlive them, so it is the
-    /// last field.
+    /// last field (with the vision graphs').
     shared_weights: Option<SharedInitializers>,
+    _vision_weights: Option<SharedInitializers>,
 }
 
 /// A decode session of fixed shapes, replayed as a CUDA graph.
@@ -195,8 +212,10 @@ impl UnlimitedOcrAdapter {
                 }
                 Some(
                     bytes
-                        .chunks_exact(2)
-                        .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)))
                         .collect::<Vec<_>>(),
                 )
             }
@@ -240,7 +259,38 @@ impl UnlimitedOcrAdapter {
             None => backend,
         };
         let started = Instant::now();
-        let vision = backend.load_session(&artifacts.vision)?;
+        let vision_weights =
+            match &artifacts.manifest.vision_shared_initializers {
+                Some(shared) if !shared.tensors.is_empty() => Some(backend.upload_initializers(
+                    &artifacts.root.join(&shared.data_file),
+                    &shared.tensors,
+                )?),
+                _ => None,
+            };
+        let vision = load_llm(&backend, &artifacts.vision, vision_weights.as_ref())?;
+        let vision_tile = match &artifacts.vision_tile {
+            Some((graph, newline)) => {
+                let session = load_llm(&backend, graph, vision_weights.as_ref())?;
+                let bytes =
+                    std::fs::read(newline).map_err(|e| InfraError::io(Some(newline.clone()), e))?;
+                let newline = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect::<Vec<_>>();
+                if newline.len() != runtime.hidden_size {
+                    return Err(InfraError::Adapter(format!(
+                        "the newline feature has {} values, expected {}",
+                        newline.len(),
+                        runtime.hidden_size
+                    )));
+                }
+                Some((session, newline))
+            }
+            None => None,
+        };
+        let token_classes = repetition::TokenClasses::from_tokenizer(&tokenizer);
         let shared_weights =
             match &artifacts.manifest.device_shared_initializers {
                 Some(shared) if !shared.tensors.is_empty() => Some(backend.upload_initializers(
@@ -267,6 +317,7 @@ impl UnlimitedOcrAdapter {
             model_id = spec.id,
             root = %artifacts.root.display(),
             vision_provider = ?vision.provider(),
+            gundam = vision_tile.is_some(),
             llm_provider = ?prefill.provider(),
             shared_weight_mib = shared_weights.as_ref().map(|w| w.bytes() >> 20),
             load_ms = started.elapsed().as_millis() as u64,
@@ -280,6 +331,8 @@ impl UnlimitedOcrAdapter {
             instruction,
             embeddings,
             settings,
+            token_classes,
+            vision_tile,
             backend,
             cache: None,
             vision,
@@ -288,6 +341,7 @@ impl UnlimitedOcrAdapter {
             graph_decoders: Vec::new(),
             last_timings: OcrTimings::default(),
             shared_weights,
+            _vision_weights: vision_weights,
         })
     }
 
@@ -316,6 +370,7 @@ impl UnlimitedOcrAdapter {
         &mut self,
         image: &Option<FileRef>,
         documents: &[OcrDocument],
+        vision_mode: OcrVisionMode,
     ) -> Result<InferenceOutput> {
         let documents = InferenceInput::ocr_documents(image, documents)
             .into_iter()
@@ -326,7 +381,7 @@ impl UnlimitedOcrAdapter {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
-        let outputs = self.recognize(&documents)?;
+        let outputs = self.recognize_with(&documents, vision_mode)?;
         let text = outputs
             .iter()
             .map(|doc| doc.text.as_str())
@@ -343,16 +398,36 @@ impl UnlimitedOcrAdapter {
                     finish_reason: match doc.finish {
                         Finish::Stop => "stop",
                         Finish::Length => "length",
+                        Finish::Repetition => "repetition",
                     }
                     .to_string(),
+                    vision_mode: if doc.gundam { "gundam" } else { "base" }.to_string(),
+                    retried: doc.retried,
                 })
                 .collect(),
         })
     }
 
-    /// OCR of documents (base mode, each page padded to the square), decoded
-    /// in parallel; results in the order of `documents`.
+    /// OCR of documents in the spec's `vision_mode` (see [`Self::recognize_with`]).
     pub fn recognize(&mut self, documents: &[Vec<Page>]) -> Result<Vec<DocumentOutput>> {
+        self.recognize_with(documents, OcrVisionMode::Auto)
+    }
+
+    /// OCR of documents, decoded in parallel; results in the order of
+    /// `documents`.
+    ///
+    /// `vision_mode` (`auto`: the spec's setting, itself `auto` by default):
+    /// `base` reads each page padded to 1024x1024, `gundam` also as 640x640
+    /// tiles (upstream's crop mode, for dense pages). `auto` reads a one-page
+    /// document in gundam mode (upstream's default for one image) and longer
+    /// ones in base mode; a document whose decoding loops in base mode is read
+    /// again in gundam mode. A loop in gundam mode (or with no tiles to read)
+    /// is cut out of the text and its page closed (`Finish::Repetition`).
+    pub fn recognize_with(
+        &mut self,
+        documents: &[Vec<Page>],
+        vision_mode: OcrVisionMode,
+    ) -> Result<Vec<DocumentOutput>> {
         let settings = self.settings;
         if documents.is_empty() {
             return Err(InfraError::BadRequest(
@@ -382,92 +457,105 @@ impl UnlimitedOcrAdapter {
                 settings.max_pages_per_request, self.model_id
             )));
         }
-        let runtime = self.artifacts.manifest.runtime.clone();
-        let geometry = Geometry::from_runtime(&runtime);
-        let mut sequences = documents
+        let mode = match vision_mode {
+            OcrVisionMode::Auto => settings.vision_mode,
+            other => other,
+        };
+        let tiles = self.artifacts.manifest.runtime.tiles.clone();
+        if mode == OcrVisionMode::Gundam && (tiles.is_none() || self.vision_tile.is_none()) {
+            return Err(InfraError::BadRequest(format!(
+                "model `{}` has no gundam tile graph; re-export the package or use vision_mode base",
+                self.model_id
+            )));
+        }
+        // Each page's tile grid (None: one tile or less, no tiles to read).
+        let grids = documents
             .iter()
             .map(|pages| {
-                let limits = Limits {
-                    max_page_tokens: settings.max_page_tokens,
-                    max_new_tokens: settings.max_new_tokens_per_page * pages.len(),
-                    ngram_size: runtime.no_repeat_ngram_size,
-                    ngram_window: if pages.len() > 1 {
-                        runtime.ngram_window_document
-                    } else {
-                        runtime.ngram_window_page
-                    },
-                };
-                Sequence::new(&runtime, &self.instruction, pages.len(), limits)
+                pages
+                    .iter()
+                    .map(|page| {
+                        let (width, height) = page_size(page)?;
+                        Ok(tiles.as_ref().and_then(|t| {
+                            preprocess::tile_grid(
+                                width,
+                                height,
+                                t.tile_size,
+                                t.min_tiles,
+                                t.max_tiles,
+                            )
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let can_tile =
+            |doc: usize| self.vision_tile.is_some() && grids[doc].iter().any(Option::is_some);
+        let first_gundam = (0..documents.len())
+            .map(|doc| match mode {
+                OcrVisionMode::Base => false,
+                OcrVisionMode::Gundam => true,
+                OcrVisionMode::Auto => documents[doc].len() == 1 && can_tile(doc),
             })
             .collect::<Vec<_>>();
-        let needed = geometry.region(sequences.iter().map(|s| s.block_region));
-        let region = bucket_region(needed, geometry.min_blocks * geometry.block);
-        let capacity = geometry.capacity(region);
-        let rows = bucket_rows(
-            settings
-                .max_batch
-                .min(sequences.len())
-                .min(settings.max_batch_slots / capacity)
-                .max(1),
-            settings.max_batch,
-        );
-        self.ensure_cache(rows, capacity, &runtime)?;
+        // Auto mode: a base-mode loop sends the document to the gundam pass.
+        let retry_on_loop = (0..documents.len())
+            .map(|doc| mode == OcrVisionMode::Auto && !first_gundam[doc] && can_tile(doc))
+            .collect::<Vec<_>>();
 
+        let started_all = Instant::now();
         let mut timings = OcrTimings {
             documents: documents.len(),
             pages: total_pages,
-            rows,
-            capacity,
             ..OcrTimings::default()
         };
-        let mut pending = (0..sequences.len()).collect::<VecDeque<_>>();
-        let mut active: Vec<Option<usize>> = vec![None; rows];
-        let started_all = Instant::now();
-        loop {
-            for (row, slot) in active.iter_mut().enumerate() {
-                while slot.is_none() {
-                    let Some(index) = pending.pop_front() else {
-                        break;
-                    };
-                    let started = Instant::now();
-                    let features = self.page_features(&documents[index], &runtime)?;
-                    timings.vision_ms += ms(started);
-                    let started = Instant::now();
-                    self.prefill_row(row, &mut sequences[index], &features, region, &runtime)?;
-                    timings.prefill_ms += ms(started);
-                    timings.prompt_tokens += sequences[index].prompt;
-                    if !sequences[index].done() {
-                        *slot = Some(index);
-                    }
-                }
-            }
-            if active.iter().all(Option::is_none) {
-                break;
-            }
-            let started = Instant::now();
-            self.decode_step(&active, &mut sequences, region, &runtime)?;
-            timings.decode_ms += ms(started);
-            timings.decode_steps += 1;
-            for slot in active.iter_mut() {
-                if slot.is_some_and(|index| sequences[index].done()) {
-                    *slot = None;
-                }
+        let all = (0..documents.len()).collect::<Vec<_>>();
+        let mut results = self.decode_pass(
+            documents,
+            &grids,
+            &all,
+            &first_gundam,
+            &retry_on_loop,
+            &mut timings,
+        )?;
+        let retry = all
+            .iter()
+            .copied()
+            .filter(|&doc| results[doc].as_ref().is_some_and(|r| r.retry))
+            .collect::<Vec<_>>();
+        if !retry.is_empty() {
+            tracing::info!(
+                model_id = %self.model_id,
+                documents = retry.len(),
+                "Unlimited-OCR base mode looped; reading again with gundam tiles"
+            );
+            let gundam = vec![true; documents.len()];
+            let none = vec![false; documents.len()];
+            let again =
+                self.decode_pass(documents, &grids, &retry, &gundam, &none, &mut timings)?;
+            for doc in retry {
+                let mut result = again[doc].clone().expect("the retry pass decoded it");
+                result.retried = true;
+                results[doc] = Some(result);
             }
         }
 
-        let mut outputs = Vec::with_capacity(sequences.len());
-        for sequence in &sequences {
-            timings.generated_tokens += sequence.generated.len();
+        let mut outputs = Vec::with_capacity(documents.len());
+        for result in results {
+            let result = result.expect("every document was decoded");
+            timings.generated_tokens += result.generated;
             let text = self
                 .tokenizer
-                .decode(&sequence.generated, false)
+                .decode(&result.tokens, false)
                 .map_err(|e| InfraError::Adapter(format!("detokenize OCR output: {e}")))?;
             let text = text.trim().to_string();
             outputs.push(DocumentOutput {
                 pages: split_pages(&text),
                 text,
-                generated_tokens: sequence.generated.len(),
-                finish: sequence.finish.unwrap_or(Finish::Length),
+                generated_tokens: result.generated,
+                finish: result.finish,
+                gundam: result.gundam,
+                retried: result.retried,
             });
         }
         tracing::info!(
@@ -489,12 +577,164 @@ impl UnlimitedOcrAdapter {
         Ok(outputs)
     }
 
-    /// The image-token embeddings of a document's pages, `[pages * 273, hidden]`.
-    fn page_features(&mut self, pages: &[Page], runtime: &PackageRuntime) -> Result<Vec<f32>> {
+    /// Decodes the documents `which` (gundam ones with their tiles) in one
+    /// batched cache. A loop in a document with `retry_on_loop` ends it with
+    /// `retry` set; a loop elsewhere is cut out and its page closed.
+    fn decode_pass(
+        &mut self,
+        documents: &[Vec<Page>],
+        grids: &[Vec<Option<(usize, usize)>>],
+        which: &[usize],
+        gundam: &[bool],
+        retry_on_loop: &[bool],
+        timings: &mut OcrTimings,
+    ) -> Result<Vec<Option<PassResult>>> {
+        let settings = self.settings;
+        let runtime = self.artifacts.manifest.runtime.clone();
+        let geometry = Geometry::from_runtime(&runtime);
+        let tile_grid = runtime.tiles.as_ref().map_or(0, |t| t.tile_grid);
+        let page_tokens = |doc: usize| {
+            grids[doc]
+                .iter()
+                .map(|grid| match grid {
+                    Some((w, h)) if gundam[doc] => {
+                        runtime.image_tokens_per_page + (tile_grid * w + 1) * tile_grid * h
+                    }
+                    _ => runtime.image_tokens_per_page,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut sequences = which
+            .iter()
+            .map(|&doc| {
+                let pages = documents[doc].len();
+                let limits = Limits {
+                    max_page_tokens: settings.max_page_tokens,
+                    max_new_tokens: settings.max_new_tokens_per_page * pages,
+                    ngram_size: runtime.no_repeat_ngram_size,
+                    ngram_window: if pages > 1 {
+                        runtime.ngram_window_document
+                    } else {
+                        runtime.ngram_window_page
+                    },
+                };
+                Sequence::new(&runtime, &self.instruction, &page_tokens(doc), limits)
+            })
+            .collect::<Vec<_>>();
+        let needed = geometry.region(sequences.iter().map(|s| s.block_region));
+        let region = bucket_region(needed, geometry.min_blocks * geometry.block);
+        let capacity = geometry.capacity(region);
+        let rows = bucket_rows(
+            which.len(),
+            settings
+                .max_batch
+                .min(settings.max_batch_slots / capacity)
+                .max(1),
+        );
+        self.ensure_cache(rows, capacity, &runtime)?;
+        timings.rows = timings.rows.max(rows);
+        timings.capacity = timings.capacity.max(capacity);
+
+        // Per sequence: where the repetition check starts, when it last ran,
+        // and whether it ended on a loop to retry.
+        let mut scan_from = vec![0usize; sequences.len()];
+        let mut checked_at = vec![0usize; sequences.len()];
+        let mut retry = vec![false; sequences.len()];
+        let mut pending = (0..sequences.len()).collect::<VecDeque<_>>();
+        let mut active: Vec<Option<usize>> = vec![None; rows];
+        loop {
+            for (row, slot) in active.iter_mut().enumerate() {
+                while slot.is_none() {
+                    let Some(index) = pending.pop_front() else {
+                        break;
+                    };
+                    let doc = which[index];
+                    let started = Instant::now();
+                    let features =
+                        self.page_features(&documents[doc], &grids[doc], gundam[doc], &runtime)?;
+                    timings.vision_ms += ms(started);
+                    let started = Instant::now();
+                    self.prefill_row(row, &mut sequences[index], &features, region, &runtime)?;
+                    timings.prefill_ms += ms(started);
+                    timings.prompt_tokens += sequences[index].prompt;
+                    if !sequences[index].done() {
+                        *slot = Some(index);
+                    }
+                }
+            }
+            if active.iter().all(Option::is_none) {
+                break;
+            }
+            let started = Instant::now();
+            self.decode_step(&active, &mut sequences, region, &runtime)?;
+            timings.decode_ms += ms(started);
+            timings.decode_steps += 1;
+            for slot in active.iter_mut() {
+                let Some(index) = *slot else { continue };
+                let sequence = &mut sequences[index];
+                let len = sequence.generated.len();
+                if !sequence.done() && len >= checked_at[index] + LOOP_CHECK_EVERY {
+                    checked_at[index] = len;
+                    let from = scan_from[index];
+                    if let Some(cut) =
+                        repetition::find_loop(&sequence.generated[from..], &self.token_classes)
+                    {
+                        let cut = from + cut;
+                        tracing::info!(
+                            model_id = %self.model_id,
+                            document = which[index],
+                            gundam = gundam[which[index]],
+                            generated = len,
+                            cut,
+                            retry = retry_on_loop[which[index]],
+                            "Unlimited-OCR decoding loop"
+                        );
+                        if retry_on_loop[which[index]] {
+                            retry[index] = true;
+                            sequence.finish = Some(Finish::Repetition);
+                        } else {
+                            sequence.cut_repetition(cut);
+                            scan_from[index] = len;
+                        }
+                    }
+                }
+                if sequence.done() {
+                    *slot = None;
+                }
+            }
+        }
+
+        let mut results = vec![None; documents.len()];
+        for (index, sequence) in sequences.into_iter().enumerate() {
+            let doc = which[index];
+            results[doc] = Some(PassResult {
+                tokens: sequence.output_tokens(),
+                generated: sequence.generated.len(),
+                finish: sequence.finish.unwrap_or(Finish::Length),
+                gundam: gundam[doc] && grids[doc].iter().any(Option::is_some),
+                retry: retry[index],
+                retried: false,
+            });
+        }
+        Ok(results)
+    }
+
+    /// The image-token embeddings of a document's pages, `[tokens, hidden]`:
+    /// per page (gundam with a grid) the tile features, 10 per row and each
+    /// row ended by the newline feature, then the global view (16 rows of 17
+    /// and the separator), as upstream lays them out.
+    fn page_features(
+        &mut self,
+        pages: &[Page],
+        grids: &[Option<(usize, usize)>],
+        gundam: bool,
+        runtime: &PackageRuntime,
+    ) -> Result<Vec<f32>> {
         let size = runtime.image_size as usize;
-        let per_page = runtime.image_tokens_per_page * runtime.hidden_size;
+        let hidden = runtime.hidden_size;
+        let per_page = runtime.image_tokens_per_page * hidden;
         let mut features = Vec::with_capacity(per_page * pages.len());
-        for page in pages {
+        for (page, grid) in pages.iter().zip(grids) {
             let loaded;
             let image = match page {
                 Page::Image(image) => image,
@@ -503,6 +743,56 @@ impl UnlimitedOcrAdapter {
                     &loaded
                 }
             };
+            if let (true, Some((w, h)), Some(layout)) = (gundam, grid, runtime.tiles.as_ref()) {
+                let (tile_session, newline) = self
+                    .vision_tile
+                    .as_mut()
+                    .expect("gundam needs the tile graph");
+                let tile = layout.tile_size as usize;
+                let g = layout.tile_grid;
+                let pixels = preprocess::tile_tensors(image, (*w, *h), layout.tile_size);
+                let per_tile = 3 * tile * tile;
+                let mut tile_features = Vec::with_capacity(w * h * g * g * hidden);
+                for chunk in pixels.chunks(per_tile * TILES_PER_RUN) {
+                    let count = chunk.len() / per_tile;
+                    let output = tile_session
+                        .run_tensors_releasing_memory(&[OrtTensorInput {
+                            name: "pixel_values".to_string(),
+                            shape: vec![count, 3, tile, tile],
+                            data: OrtTensorData::F32(chunk.to_vec()),
+                        }])?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            InfraError::Backend("tile vision graph returned no output".to_string())
+                        })?;
+                    let OrtTensorData::F32(values) = output.data else {
+                        return Err(InfraError::Backend(
+                            "tile vision graph output is not f32".to_string(),
+                        ));
+                    };
+                    if values.len() != count * g * g * hidden {
+                        return Err(InfraError::Backend(format!(
+                            "tile vision graph returned {} values, expected {count} x {} x {hidden}",
+                            values.len(),
+                            g * g
+                        )));
+                    }
+                    tile_features.extend(values);
+                }
+                // [h, w, g, g, D] -> rows of the whole grid: (tile row, feature row) then
+                // (tile column, feature column), each row followed by the newline.
+                for ty in 0..*h {
+                    for fy in 0..g {
+                        for tx in 0..*w {
+                            let tile_index = ty * w + tx;
+                            let start = ((tile_index * g + fy) * g) * hidden;
+                            features.extend_from_slice(&tile_features[start..start + g * hidden]);
+                        }
+                        features.extend_from_slice(newline);
+                    }
+                }
+            }
             let pixels = preprocess::page_tensor(image, runtime.image_size);
             let output = self
                 .vision
@@ -900,10 +1190,33 @@ fn load_llm(
     }
 }
 
-/// Rows of a cache: a power of two (the bucket of the decode session), at
-/// most `max_batch`.
-fn bucket_rows(needed: usize, max_batch: usize) -> usize {
-    needed.max(1).next_power_of_two().min(max_batch.max(1))
+/// Rows of a cache: a power of two (the bucket of the decode session) for
+/// `documents`, within `limit` (max_batch and the slot budget).
+fn bucket_rows(documents: usize, limit: usize) -> usize {
+    let limit = limit.max(1);
+    let floor = 1usize << (usize::BITS - 1 - limit.leading_zeros());
+    documents.max(1).next_power_of_two().min(floor)
+}
+
+/// One document's result of a decode pass.
+#[derive(Debug, Clone)]
+struct PassResult {
+    /// The output tokens (loops cut out).
+    tokens: Vec<u32>,
+    generated: usize,
+    finish: Finish,
+    gundam: bool,
+    /// Looped in base mode: read again with tiles.
+    retry: bool,
+    retried: bool,
+}
+
+/// A page's pixel size, from its file header when it is a file.
+fn page_size(page: &Page) -> Result<(u32, u32)> {
+    match page {
+        Page::Image(image) => Ok(image.dimensions()),
+        Page::Path(path) => preprocess::page_size(path),
+    }
 }
 
 /// The block region of a cache: `min` doubled until it holds `needed`.
@@ -1020,6 +1333,8 @@ fn settings(spec: &ModelSpec, runtime: &PackageRuntime) -> Result<Settings> {
         max_pages_per_request: number("max_pages_per_request", None, DEFAULT_MAX_REQUEST_PAGES)?
             .max(1),
         max_page_tokens: number("max_page_tokens", None, runtime.max_page_tokens)?,
+        vision_mode: OcrVisionMode::parse(spec.metadata.get("vision_mode"))
+            .map_err(|e| InfraError::Adapter(format!("model `{}` metadata: {e}", spec.id)))?,
         cuda_graph: match std::env::var(CUDA_GRAPH_ENV) {
             Ok(value) => !matches!(value.trim(), "0" | "false" | "off"),
             Err(_) => spec

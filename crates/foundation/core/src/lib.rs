@@ -692,6 +692,9 @@ pub enum InferenceInput {
         image: Option<FileRef>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         documents: Vec<OcrDocument>,
+        /// How pages are read (`auto` when absent).
+        #[serde(default, skip_serializing_if = "OcrVisionMode::is_auto")]
+        vision_mode: OcrVisionMode,
     },
     OcrLines {
         image: FileRef,
@@ -715,7 +718,9 @@ impl InferenceInput {
     pub fn files_mut(&mut self) -> Vec<&mut FileRef> {
         match self {
             Self::AsrTranscribe { audio } => vec![audio],
-            Self::OcrRecognize { image, documents } => image
+            Self::OcrRecognize {
+                image, documents, ..
+            } => image
                 .iter_mut()
                 .chain(documents.iter_mut().flat_map(|doc| doc.pages.iter_mut()))
                 .collect(),
@@ -884,6 +889,49 @@ impl InferenceInput {
     }
 }
 
+/// How an OCR model reads a page (`vision_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrVisionMode {
+    /// The model picks per document and falls back when decoding loops.
+    #[default]
+    Auto,
+    /// The whole page at a fixed resolution (fast; small print may be lost).
+    Base,
+    /// The page also read as tiles at a higher resolution (dense pages).
+    Gundam,
+}
+
+impl OcrVisionMode {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    /// `auto` (also when absent), `base` or `gundam`.
+    pub fn parse(value: Option<&serde_json::Value>) -> std::result::Result<Self, String> {
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(Self::Auto),
+            Some(serde_json::Value::String(text)) => match text.trim() {
+                "" | "auto" => Ok(Self::Auto),
+                "base" => Ok(Self::Base),
+                "gundam" | "tiles" => Ok(Self::Gundam),
+                other => Err(format!(
+                    "ocr vision_mode `{other}` is not `auto`, `base` or `gundam`"
+                )),
+            },
+            Some(other) => Err(format!("ocr vision_mode must be a string, got {other}")),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Base => "base",
+            Self::Gundam => "gundam",
+        }
+    }
+}
+
 /// One document's OCR result.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OcrDocumentText {
@@ -893,8 +941,15 @@ pub struct OcrDocumentText {
     /// The text of each page (the output split at `<PAGE>`), in order.
     pub pages: Vec<String>,
     pub generated_tokens: usize,
-    /// `stop` (the model ended the document) or `length` (token budget).
+    /// `stop` (the model ended the document), `length` (token budget) or
+    /// `repetition` (a decoding loop was cut out of the text).
     pub finish_reason: String,
+    /// How the pages were read in the end: `base` or `gundam`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vision_mode: String,
+    /// The document was read again in gundam mode after base mode looped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retried: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

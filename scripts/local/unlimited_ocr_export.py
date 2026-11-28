@@ -42,10 +42,16 @@ The router of every layer is one custom op, ``local.uocr::RouterMask``
 as ``libuocr_ops.so`` by ``scripts/local/uocr_ops_build.py``): its ~55 ONNX ops
 per layer and step were most of the decode time.
 
-Precision: LLM linear weights FP16 (FP16 GEMMs with FP32 accumulation), residual
-stream, norms, router and softmax FP32, KV cache FP16. Routed experts int8 (symmetric per
-output channel, CUTLASS-prepacked by ONNX Runtime's quantizer) through
-``com.microsoft.QMoE``; ``--expert-precision fp16`` keeps them FP16.
+Precision (defaults): LLM linear weights FP16 (FP16 GEMMs with FP32
+accumulation), residual stream, norms, router and softmax FP32, KV cache FP16;
+routed experts int4 block-wise (block 64, CUTLASS-prepacked by ONNX Runtime's
+quantizer) through ``com.microsoft.QMoE``; LM head int8 (``MatMulNBits``); the
+token embedding table in host memory. ``--expert-precision``,
+``--lm-head-precision`` and ``--embeddings`` select others.
+
+Gundam (upstream crop mode): ``unlimited_ocr_vision_tile.onnx`` reads 640x640
+tiles; the runtime lays their features out before the global view's
+(``page_features`` below is the reference).
 
 The source is the ``baidu/Unlimited-OCR-2`` checkpoint, verified at revision
 ``cb16b920ec2249c4b280f3aa67942e00b5099122``.
@@ -81,6 +87,15 @@ MANIFEST_SCHEMA = "local.unlimited_ocr.package.v2"
 SOURCE_REPO = "baidu/Unlimited-OCR-2"
 SOURCE_REVISION = "cb16b920ec2249c4b280f3aa67942e00b5099122"
 VISION_GRAPH = "unlimited_ocr_vision.onnx"
+VISION_TILE_GRAPH = "unlimited_ocr_vision_tile.onnx"
+VISION_DATA = "unlimited_ocr_vision.data"
+NEWLINE = "unlimited_ocr_newline.f32"
+# Gundam mode (upstream crop_mode): 640x640 tiles of 10x10 features beside the
+# 1024 global view; 2..16 tiles, for pages larger than a tile.
+TILE_SIZE = 640
+TILE_GRID = 10
+MIN_TILES = 2
+MAX_TILES = 16
 PREFILL_GRAPH = "unlimited_ocr_prefill.onnx"
 DECODE_GRAPH = "unlimited_ocr_decode.onnx"
 LLM_DATA = "unlimited_ocr_llm.data"
@@ -213,15 +228,26 @@ def check_routing(config) -> None:
 # ---------------------------------------------------------------------------
 
 
-def prompt_ids(tokenizer, pages: int) -> tuple[list[int], list[bool]]:
-    """Upstream ``infer`` base mode: ``[BOS] + "<PAGE><image>" * pages + instruction``."""
+def page_image_tokens(grid: tuple[int, int] | None) -> int:
+    """Image tokens of a page: the global view, plus (10w+1) x 10h tile tokens
+    for a gundam page of w x h tiles."""
+    if grid is None:
+        return IMAGE_TOKENS
+    w, h = grid
+    return IMAGE_TOKENS + (TILE_GRID * w + 1) * TILE_GRID * h
+
+
+def prompt_ids(tokenizer, pages) -> tuple[list[int], list[bool]]:
+    """Upstream ``infer``: ``[BOS] + "<PAGE><image>" * pages + instruction``.
+    ``pages``: a page count (base mode) or each page's image token count."""
     page = tokenizer.encode("<PAGE>", add_special_tokens=False)
     if page != [PAGE_TOKEN_ID]:
         raise RuntimeError(f"<PAGE> tokenizes to {page}")
+    counts = [IMAGE_TOKENS] * pages if isinstance(pages, int) else list(pages)
     ids, mask = [BOS_TOKEN_ID], [False]
-    for _ in range(pages):
-        ids += [PAGE_TOKEN_ID] + [IMAGE_TOKEN_ID] * IMAGE_TOKENS
-        mask += [False] + [True] * IMAGE_TOKENS
+    for count in counts:
+        ids += [PAGE_TOKEN_ID] + [IMAGE_TOKEN_ID] * count
+        mask += [False] + [True] * count
     tail = tokenizer.encode(INSTRUCTION, add_special_tokens=False)
     return ids + tail, mask + [False] * len(tail)
 
@@ -460,6 +486,22 @@ def build_modules(model, vision_fp16: bool, expert_precision: str = "int8", buil
             rows = torch.cat([grid, newline], dim=2).reshape(pages, GRID * (GRID + 1), dim)
             separator = self.separator.view(1, 1, dim).expand(pages, 1, dim)
             return torch.cat([rows, separator], dim=1)
+
+    class VisionTile(nn.Module):
+        """Gundam tiles: ``[N,3,640,640]`` to the projected ``[N,100,1280]``
+        features (the runtime lays them out with the newlines)."""
+
+        def __init__(self, vision):
+            super().__init__()
+            self.vision = vision
+
+        def forward(self, pixel_values):
+            if vision_fp16:
+                pixel_values = pixel_values.half()
+            sam = self.vision.sam(pixel_values)
+            clip = self.vision.clip(pixel_values, sam)
+            features = torch.cat((clip[:, 1:], sam.flatten(2).permute(0, 2, 1)), dim=-1)
+            return self.vision.projector(features).float()
 
     class RoutedExperts(torch.autograd.Function):
         """``com.microsoft.MoE`` in the graph; an FP32 reference when traced."""
@@ -864,6 +906,7 @@ def build_modules(model, vision_fp16: bool, expert_precision: str = "int8", buil
         vision.newline.data = vision.newline.data.float()
         vision.separator.data = vision.separator.data.float()
         keep_norms_fp32(vision)
+    vision.tile = VisionTile(vision).eval()
     if not build_llm:
         return vision, None, None
     core = Core().eval()
@@ -890,6 +933,50 @@ def export_graph(module, args, path: Path, input_names, output_names, dynamic_ax
     onnx.save_model(model, str(path), save_as_external_data=True, all_tensors_to_one_file=True,
                     location=data, size_threshold=1024)
     return path
+
+
+def trace_graph_fixed_pos(module, args, path: Path, input_names, output_names, dynamic_axes):
+    """``trace_graph`` for an input size the vision encoder was not trained at
+    (gundam tiles): SAM's and CLIP's position embeddings are resized with an
+    antialiased bicubic interpolation ONNX has no operator for, so they are
+    computed once eagerly at this size and traced as constants."""
+    torch, _, _ = _lazy_imports()
+    import sys as _sys
+
+    encoder = None
+    for child in module.modules():
+        name = type(child).__module__
+        if name.endswith("deepencoder"):
+            encoder = _sys.modules[name]
+            break
+    if encoder is None:
+        raise RuntimeError("the vision encoder module (deepencoder) was not found")
+    originals = {name: getattr(encoder, name) for name in ("get_abs_pos", "get_abs_pos_sam")}
+    cache: dict[tuple, Any] = {}
+
+    def recording(name):
+        def wrapper(abs_pos, tgt_size):
+            out = originals[name](abs_pos, tgt_size)
+            cache[(name, tuple(int(d) for d in abs_pos.shape), int(tgt_size))] = out.detach().clone()
+            return out
+        return wrapper
+
+    def replaying(name):
+        def wrapper(abs_pos, tgt_size):
+            return cache[(name, tuple(int(d) for d in abs_pos.shape), int(tgt_size))]
+        return wrapper
+
+    try:
+        for name in originals:
+            setattr(encoder, name, recording(name))
+        with torch.no_grad():
+            module(*args)
+        for name in originals:
+            setattr(encoder, name, replaying(name))
+        return trace_graph(module, args, path, input_names, output_names, dynamic_axes)
+    finally:
+        for name, fn in originals.items():
+            setattr(encoder, name, fn)
 
 
 def trace_graph(module, args, path: Path, input_names, output_names, dynamic_axes):
@@ -941,29 +1028,48 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
     # several GB each).
     data_path = out / data_name
     offsets: dict[str, tuple[int, int]] = {}
-    digests: dict[str, str] = {}
     meta: dict[str, tuple[int, list[int]]] = {}
     users: dict[str, set[str]] = {}
+    # Tensors are matched by content: the exporter names folded constants
+    # (transposed weights) per graph, so one weight can carry different names
+    # in two graphs, and one name different tensors. Equal content takes the
+    # name it was first written under.
+    by_digest: dict[str, str] = {}
+    digest_of: dict[str, str] = {}
     with data_path.open("wb") as handle:
         for graph_name, model in models.items():
+            renames: dict[str, str] = {}
+            used: set[str] = set()
             for init in model.graph.initializer:
                 raw = numpy_helper.to_array(init).tobytes()
                 if len(raw) < inline_below:
+                    used.add(init.name)
                     continue
                 digest = hashlib.sha256(raw).hexdigest()
-                known = digests.get(init.name)
-                if known is not None and known != digest:
-                    raise RuntimeError(f"initializer `{init.name}` differs between graphs")
-                if known is None:
+                owner = by_digest.get(digest)
+                if owner is not None and owner not in used:
+                    name = owner
+                elif init.name in digest_of or init.name in used:
+                    if not init.name.startswith("onnx::"):
+                        raise RuntimeError(f"initializer `{init.name}` differs between graphs")
+                    name = f"{init.name}@{Path(graph_name).stem}"
+                else:
+                    name = init.name
+                if name != init.name:
+                    renames[init.name] = name
+                    init.name = name
+                used.add(name)
+                if name not in offsets:
                     pad = (-handle.tell()) % 64
                     handle.write(b"\0" * pad)
-                    offsets[init.name] = (handle.tell(), len(raw))
+                    offsets[name] = (handle.tell(), len(raw))
                     handle.write(raw)
-                    digests[init.name] = digest
-                    meta[init.name] = (init.data_type, [int(d) for d in init.dims])
-                users.setdefault(init.name, set()).add(graph_name)
+                    digest_of[name] = digest
+                    by_digest.setdefault(digest, name)
+                    meta[name] = (init.data_type, [int(d) for d in init.dims])
+                users.setdefault(name, set()).add(graph_name)
                 del raw
-                offset, length = offsets[init.name]
+                offset, length = offsets[name]
                 init.ClearField("raw_data")
                 for field in ("float_data", "int32_data", "int64_data", "double_data", "uint64_data", "string_data"):
                     init.ClearField(field)
@@ -973,6 +1079,11 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
                     entry = init.external_data.add()
                     entry.key = key
                     entry.value = value
+            if renames:
+                for node in model.graph.node:
+                    for i, name in enumerate(node.input):
+                        if name in renames:
+                            node.input[i] = renames[name]
     for graph_name, model in models.items():
         target = out / graph_name
         target.unlink(missing_ok=True)
@@ -1063,9 +1174,12 @@ def cmd_export(args: argparse.Namespace) -> int:
     layers = config.num_hidden_layers
     heads = config.num_key_value_heads
     shared = None
+    vision_shared = None
     if "vision" in args.graphs:
-        print("exporting vision graph", flush=True)
-        export_graph(
+        print("exporting vision graphs", flush=True)
+        tile = vision.tile
+        del vision.tile  # not a submodule of the global-view graph
+        global_model = trace_graph(
             vision,
             (torch.zeros(1, 3, IMAGE_SIZE, IMAGE_SIZE),),
             out / VISION_GRAPH,
@@ -1073,6 +1187,18 @@ def cmd_export(args: argparse.Namespace) -> int:
             ["image_features"],
             {"pixel_values": {0: "pages"}, "image_features": {0: "pages"}},
         )
+        tile_model = trace_graph_fixed_pos(
+            tile,
+            (torch.zeros(1, 3, TILE_SIZE, TILE_SIZE),),
+            out / VISION_TILE_GRAPH,
+            ["pixel_values"],
+            ["tile_features"],
+            {"pixel_values": {0: "tiles"}, "tile_features": {0: "tiles"}},
+        )
+        vision_shared = save_with_shared_weights({VISION_GRAPH: global_model, VISION_TILE_GRAPH: tile_model},
+                                                 out, VISION_DATA)
+        (out / (VISION_GRAPH + ".data")).unlink(missing_ok=True)
+        vision.newline.detach().float().numpy().tofile(out / NEWLINE)
 
     if "llm" in args.graphs:
         batch, capacity = 2, MIN_BLOCKS * BLOCK + RING
@@ -1158,6 +1284,8 @@ def cmd_export(args: argparse.Namespace) -> int:
     previous = out / "manifest.json"
     if previous.is_file():
         old = json.loads(previous.read_text(encoding="utf-8"))
+        if old.get("schema") == MANIFEST_SCHEMA and vision_shared is None:
+            vision_shared = old.get("vision_shared_initializers", {}).get("tensors")
         if old.get("schema") == MANIFEST_SCHEMA:
             if shared is None:
                 shared = old.get("device_shared_initializers", {}).get("tensors")
@@ -1173,6 +1301,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         args.expert_precision = None
     for name in TOKENIZER_FILES:
         shutil.copy2(source / name, out / name)
+    args.vision_shared = vision_shared
     write_manifest(out, config, args, head_dim, shared, time.time() - started)
     print(f"package written to {out}", flush=True)
     return 0
@@ -1192,7 +1321,14 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
             "lm_head": getattr(args, "lm_head_precision", "fp16"),
             "vision": args.vision_precision,
         },
-        "graphs": {"vision": VISION_GRAPH, "prefill": PREFILL_GRAPH, "decode": DECODE_GRAPH},
+        "graphs": {"vision": VISION_GRAPH, "vision_tile": VISION_TILE_GRAPH, "prefill": PREFILL_GRAPH,
+                   "decode": DECODE_GRAPH},
+        # Weights both vision graphs reference (uploaded once).
+        "vision_shared_initializers": {
+            "graphs": [VISION_GRAPH, VISION_TILE_GRAPH],
+            "data_file": VISION_DATA,
+            "tensors": getattr(args, "vision_shared", None) or [],
+        },
         # ONNX Runtime custom op library (Linux x86_64, CUDA) the LLM graphs need.
         "custom_ops_library": CUSTOM_OPS,
         # Host embeddings: `input_ids` of the LLM graphs are FP16 embeddings
@@ -1201,6 +1337,14 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
         "runtime": {
             "image_size": IMAGE_SIZE,
             "image_tokens_per_page": IMAGE_TOKENS,
+            # Gundam mode: tile_size tiles of tile_grid x tile_grid features,
+            # min_tiles..max_tiles per page; `newline` (f32 [hidden]) ends each
+            # row of tile features.
+            "tile_size": TILE_SIZE,
+            "tile_grid": TILE_GRID,
+            "min_tiles": MIN_TILES,
+            "max_tiles": MAX_TILES,
+            "newline": NEWLINE,
             "image_token_id": IMAGE_TOKEN_ID,
             "page_token_id": PAGE_TOKEN_ID,
             "bos_token_id": BOS_TOKEN_ID,
@@ -1270,6 +1414,44 @@ def preprocess(image_path: Path):
     return array.transpose(2, 0, 1).copy()[None]
 
 
+def tile_grid(width: int, height: int) -> tuple[int, int] | None:
+    """Upstream ``dynamic_preprocess`` grid (w, h) for a page, None when it fits
+    one tile (gundam then reads only the global view)."""
+    if width <= TILE_SIZE and height <= TILE_SIZE:
+        return None
+    aspect = width / height
+    ratios = sorted({(i, j) for n in range(MIN_TILES, MAX_TILES + 1) for i in range(1, n + 1)
+                     for j in range(1, n + 1) if MIN_TILES <= i * j <= MAX_TILES}, key=lambda r: r[0] * r[1])
+    best, best_diff = (1, 1), float("inf")
+    area = width * height
+    for ratio in ratios:
+        diff = abs(aspect - ratio[0] / ratio[1])
+        if diff < best_diff:
+            best, best_diff = ratio, diff
+        elif diff == best_diff and area > 0.5 * TILE_SIZE * TILE_SIZE * ratio[0] * ratio[1]:
+            best = ratio
+    return best
+
+
+def preprocess_tiles(image_path: Path):
+    """Gundam tiles of a page: ``(tiles [N,3,640,640], (w, h))`` or ``(None, None)``."""
+    import numpy as np
+    from PIL import Image
+
+    image = Image.open(image_path).convert("RGB")
+    grid = tile_grid(*image.size)
+    if grid is None:
+        return None, None
+    w, h = grid
+    resized = image.resize((TILE_SIZE * w, TILE_SIZE * h))
+    tiles = []
+    for i in range(w * h):
+        x, y = (i % w) * TILE_SIZE, (i // w) * TILE_SIZE
+        tile = np.asarray(resized.crop((x, y, x + TILE_SIZE, y + TILE_SIZE)), dtype=np.float32) / 255.0
+        tiles.append(((tile - 0.5) / 0.5).transpose(2, 0, 1))
+    return np.stack(tiles), grid
+
+
 def rope_cos_sin(runtime: dict, tok, page):
     """``[..., 128]`` cos and sin of the page-2D RoPE angles (float32, as the
     upstream module computes them)."""
@@ -1333,6 +1515,27 @@ class OnnxPackage:
         vision = self.session("vision")
         rows = [vision.run(None, {"pixel_values": pixel_values[i:i + 1]})[0] for i in range(pixel_values.shape[0])]
         return np.concatenate(rows, axis=0)
+
+    def page_features(self, path: Path, gundam: bool):
+        """``(features [tokens, hidden], tokens)`` of one page: upstream's layout,
+        the tile rows (each ended by the newline) before the global view."""
+        import numpy as np
+
+        global_view = self.image_features(preprocess(path))[0]
+        tiles, grid = preprocess_tiles(path) if gundam else (None, None)
+        if tiles is None:
+            return global_view, IMAGE_TOKENS
+        w, h = grid
+        g = TILE_GRID
+        tile = self.session("vision_tile")
+        feats = np.concatenate([tile.run(None, {"pixel_values": tiles[i:i + 1]})[0] for i in range(len(tiles))])
+        dim = feats.shape[-1]
+        local = feats.reshape(h, w, g, g, dim).transpose(0, 2, 1, 3, 4).reshape(h * g, w * g, dim)
+        newline = np.fromfile(self.package / self.runtime["newline"], dtype=np.float32).reshape(1, 1, dim)
+        local = np.concatenate([local, np.broadcast_to(newline, (h * g, 1, dim))], axis=1).reshape(-1, dim)
+        out = np.concatenate([local, global_view], axis=0)
+        assert out.shape[0] == page_image_tokens(grid)
+        return out, out.shape[0]
 
     def generate(self, docs: list[tuple[list[int], list[bool], Any, int]], max_batch: int = 8,
                  prefill_chunk: int = 1024, max_page_tokens: int = MAX_PAGE_TOKENS, max_new_tokens=None):
@@ -1546,13 +1749,13 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--vision-precision", choices=("fp32", "fp16"), default="fp16",
                         help="fp16 keeps normalization layers in fp32")
     export.add_argument("--graphs", nargs="+", choices=("vision", "llm"), default=["vision", "llm"])
-    export.add_argument("--expert-precision", choices=tuple(EXPERT_PRECISIONS), default="int8",
+    export.add_argument("--expert-precision", choices=tuple(EXPERT_PRECISIONS), default="int4-b64",
                         help="routed MoE experts (QMoE): int8 / int4 per output channel, int4-b<N> block-wise "
                              "along K (block N), or fp16")
     export.add_argument("--embeddings", choices=("host", "device"), default="host",
                         help="host: the token embedding table stays in host memory (the graphs take "
                              "embeddings); device: in the graphs")
-    export.add_argument("--lm-head-precision", choices=tuple(LM_HEAD_PRECISIONS), default="fp16",
+    export.add_argument("--lm-head-precision", choices=tuple(LM_HEAD_PRECISIONS), default="int8",
                         help="LM head: fp16, or weight-only int8 (block 128) / int4 (block 32) MatMulNBits")
     export.set_defaults(func=cmd_export)
 

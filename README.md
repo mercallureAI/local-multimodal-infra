@@ -58,7 +58,7 @@
 | 模型 | 说明 | 精度 | 获取 | 硬件 |
 | --- | --- | --- | --- | --- |
 | `ppocrv5-mobile-onnx` | PP-OCRv5 文字行：场景文字、界面、名牌；也用于读取待审核图片中的文字 | FP32 | 下载 | CPU / GPU |
-| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 单页或多页文档、多文档并行：版面坐标、HTML 表格 | FP16 + INT8 专家 | 导出 | 仅 GPU |
+| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 单页或多页文档、多文档并行，密集页面自动分块识别：版面坐标、HTML 表格 | FP16 + INT4 专家 | 导出 | 仅 GPU |
 
 ### 内容审核 · [文档](docs/models/moderation.md)
 

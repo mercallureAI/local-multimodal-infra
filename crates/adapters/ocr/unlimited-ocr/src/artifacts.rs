@@ -21,6 +21,9 @@ pub struct PackageManifest {
     pub precision: PackagePrecision,
     #[serde(default)]
     pub device_shared_initializers: Option<DeviceSharedInitializers>,
+    /// Weights both vision graphs reference.
+    #[serde(default)]
+    pub vision_shared_initializers: Option<DeviceSharedInitializers>,
     /// ONNX Runtime custom op library (CUDA) the LLM graphs use.
     #[serde(default)]
     pub custom_ops_library: Option<String>,
@@ -57,14 +60,31 @@ pub struct PackagePrecision {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PackageGraphs {
     pub vision: String,
+    /// Gundam tiles (640x640); packages without it read pages in base mode only.
+    #[serde(default)]
+    pub vision_tile: Option<String>,
     pub prefill: String,
     pub decode: String,
+}
+
+/// Gundam mode: the page is also read as 640x640 tiles (upstream crop_mode).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct TileLayout {
+    pub tile_size: u32,
+    /// Features per tile side (10: 100 per tile).
+    pub tile_grid: usize,
+    pub min_tiles: usize,
+    pub max_tiles: usize,
+    /// f32 `[hidden]` file: the feature that ends each row of tile features.
+    pub newline: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct PackageRuntime {
     pub image_size: u32,
     pub image_tokens_per_page: usize,
+    #[serde(flatten, default)]
+    pub tiles: Option<TileLayout>,
     pub image_token_id: u32,
     pub page_token_id: u32,
     pub bos_token_id: u32,
@@ -104,6 +124,8 @@ pub struct PackageRuntime {
 pub struct UnlimitedOcrArtifacts {
     pub root: PathBuf,
     pub vision: PathBuf,
+    /// The gundam tile graph and the newline feature (both or neither).
+    pub vision_tile: Option<(PathBuf, PathBuf)>,
     pub prefill: PathBuf,
     pub decode: PathBuf,
     pub tokenizer: PathBuf,
@@ -148,6 +170,15 @@ impl UnlimitedOcrArtifacts {
             )));
         }
         let vision = root.join(&manifest.graphs.vision);
+        let vision_tile = match (&manifest.graphs.vision_tile, &manifest.runtime.tiles) {
+            (Some(graph), Some(tiles)) => Some((root.join(graph), root.join(&tiles.newline))),
+            _ => None,
+        };
+        let vision_data = manifest
+            .vision_shared_initializers
+            .as_ref()
+            .filter(|shared| !shared.tensors.is_empty())
+            .map(|shared| root.join(&shared.data_file));
         let prefill = root.join(&manifest.graphs.prefill);
         let decode = root.join(&manifest.graphs.decode);
         let tokenizer = root.join("tokenizer.json");
@@ -187,6 +218,12 @@ impl UnlimitedOcrArtifacts {
             .chain(shared_data.as_ref())
             .chain(custom_ops.as_ref())
             .chain(embeddings.as_ref())
+            .chain(vision_data.as_ref())
+            .chain(
+                vision_tile
+                    .iter()
+                    .flat_map(|(graph, newline)| [graph, newline]),
+            )
         {
             if !path.is_file() {
                 return Err(missing(
@@ -197,6 +234,7 @@ impl UnlimitedOcrArtifacts {
         Ok(Self {
             root,
             vision,
+            vision_tile,
             prefill,
             decode,
             tokenizer,

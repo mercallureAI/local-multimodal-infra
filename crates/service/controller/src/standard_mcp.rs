@@ -863,8 +863,9 @@ fn task_kind_guide(kind: local_core::TaskKind) -> Value {
             "params": {
                 "mode": "string, default \"document\": all files are one document parsed together (cross-page context); \"pages\": each file is its own document, all decoded in parallel",
                 "documents": "array of page lists (upload indices from 0, slot or file names), e.g. [[0,1,2],[3]]: several documents in one task; overrides mode",
+                "vision_mode": "string, default \"auto\": \"base\" reads each page whole at 1024x1024 (fast); \"gundam\" also reads it as 640x640 tiles (dense or small print); \"auto\" uses gundam for single-page documents and base for longer ones, and reads a document again in gundam when base mode loops",
             },
-            "output": "ocr_text: text (all documents, blank line between), documents[{text, pages[], generated_tokens, finish_reason}]; each page starts with <PAGE>, each block <BLOCK>category[x1, y1, x2, y2]<FORK>text (coordinates 0-999)",
+            "output": "ocr_text: text (all documents, blank line between), documents[{text, pages[], generated_tokens, finish_reason (stop, length, repetition: a decoding loop was cut out), vision_mode, retried}]; each page starts with <PAGE>, each block <BLOCK>category[x1, y1, x2, y2]<FORK>text (coordinates 0-999)",
         }),
         OcrLines => json!({
             "does": "Text lines in a photo, screenshot or game frame, with boxes.",

@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use axum::{extract::State, routing::post, Json, Router};
 use local_core::{
     AssetSignRequest, AssetSignResponse, CreateTaskRequest, FileRef, GenericTaskResult,
-    InferenceInput, InferenceOutput, InferenceTask, OcrDocument, OcrMode, StartTaskRequest,
-    TaskKind, TaskStatus, WaitTaskRequest,
+    InferenceInput, InferenceOutput, InferenceTask, OcrDocument, OcrMode, OcrVisionMode,
+    StartTaskRequest, TaskKind, TaskStatus, WaitTaskRequest,
 };
 use local_error::{InfraError, Result};
 use serde::{Deserialize, Serialize};
@@ -224,10 +224,16 @@ fn task_from_method(method: &str, params: &Value) -> Result<InferenceTask> {
         }
         "ocr_recognize" => {
             let (image, documents) = ocr_documents(params)?;
+            let vision_mode =
+                OcrVisionMode::parse(params.get("vision_mode")).map_err(InfraError::BadRequest)?;
             Ok(InferenceTask::new(
                 TaskKind::OcrRecognize,
                 model_id,
-                InferenceInput::OcrRecognize { image, documents },
+                InferenceInput::OcrRecognize {
+                    image,
+                    documents,
+                    vision_mode,
+                },
             ))
         }
         "tts_synthesize" => {
@@ -603,6 +609,7 @@ mod tests {
             InferenceInput::OcrRecognize {
                 image: Some(image),
                 documents,
+                ..
             } => {
                 assert_eq!(
                     image.path.as_deref(),

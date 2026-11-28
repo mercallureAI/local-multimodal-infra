@@ -78,7 +78,7 @@ def score(candidate: str, reference: str) -> dict:
     }
 
 
-def run_package(package: Path, reference: dict, max_batch: int) -> dict[str, dict]:
+def run_package(package: Path, reference: dict, max_batch: int, gundam: bool = False) -> dict[str, dict]:
     import numpy as np
     import transformers
 
@@ -90,9 +90,14 @@ def run_package(package: Path, reference: dict, max_batch: int) -> dict[str, dic
     docs = []
     for name in names:
         paths = [Path(p) for p in reference[name]["case"]["pages"]]
-        pixels = np.concatenate([preprocess(p) for p in paths], axis=0)
-        ids, mask = prompt_ids(tokenizer, len(paths))
-        docs.append((ids, mask, pkg.image_features(pixels), len(paths)))
+        pages = [pkg.page_features(p, gundam) for p in paths]
+        ids, mask = prompt_ids(tokenizer, [count for _, count in pages])
+        if "prompt_token_ids" in reference[name] and ids != reference[name]["prompt_token_ids"]:
+            raise RuntimeError(f"{name}: prompt differs from the reference's")
+        docs.append((ids, mask, np.concatenate([f for f, _ in pages]), len(paths)))
+    # The vision sessions are done: free their memory for the LLM sessions.
+    for name in ("vision", "vision_tile"):
+        pkg.sessions.pop(name, None)
     started = time.time()
     outs = pkg.generate(docs, max_batch=max_batch)
     seconds = time.time() - started
@@ -105,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--package", action="append", required=True, help="name=<package dir>")
     parser.add_argument("--max-batch", type=int, default=8)
+    parser.add_argument("--gundam", action="store_true", help="tile the pages (upstream crop_mode=True)")
     parser.add_argument("--cache", type=Path, default=None, help="JSON cache of decoded outputs")
     parser.add_argument("--json", type=Path, default=None, help="write the scores here")
     args = parser.parse_args(argv)
@@ -114,10 +120,10 @@ def main(argv: list[str] | None = None) -> int:
     results = {}
     for item in args.package:
         name, _, path = item.partition("=")
-        key = str(Path(path).resolve())
+        key = str(Path(path).resolve()) + ("#gundam" if args.gundam else "")
         if key not in cache:
             print(f"[eval] decoding {len(reference)} pages with {name} ({path})", flush=True)
-            cache[key] = run_package(Path(path).resolve(), reference, args.max_batch)
+            cache[key] = run_package(Path(path).resolve(), reference, args.max_batch, args.gundam)
             cache_path.write_text(json.dumps(cache, ensure_ascii=False))
         out = cache[key]
         pages = {doc: score(out["docs"][doc]["text"], reference[doc]["text"]) for doc in reference}

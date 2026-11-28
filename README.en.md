@@ -62,7 +62,7 @@ package, export it locally from the source model as its doc shows.
 | Model | What | Precision | Get it | Hardware |
 | --- | --- | --- | --- | --- |
 | `ppocrv5-mobile-onnx` | PP-OCRv5 text lines: scene text, UIs, name tags; also reads the text in images under moderation | FP32 | download | CPU / GPU |
-| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 documents of one or more pages, several in parallel: layout boxes, HTML tables | FP16 + INT8 experts | export | GPU only |
+| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 documents of one or more pages, several in parallel, tiles for dense pages: layout boxes, HTML tables | FP16 + INT4 experts | export | GPU only |
 
 ### Content moderation · [docs](docs/models/moderation.md)
 

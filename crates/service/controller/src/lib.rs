@@ -1270,6 +1270,8 @@ impl ControllerState {
                 InferenceInput::OcrRecognize {
                     image: None,
                     documents,
+                    vision_mode: local_core::OcrVisionMode::parse(status.params.get("vision_mode"))
+                        .map_err(InfraError::BadRequest)?,
                 }
             }
             local_core::TaskKind::OcrLines => InferenceInput::OcrLines {
@@ -2328,6 +2330,7 @@ fn image_task_input(kind: local_core::TaskKind, image: FileRef) -> Result<Infere
         TaskKind::OcrRecognize => InferenceInput::OcrRecognize {
             image: Some(image),
             documents: Vec::new(),
+            vision_mode: Default::default(),
         },
         TaskKind::OcrLines => InferenceInput::OcrLines { image },
         TaskKind::ImageNsfw => InferenceInput::ImageNsfw { image },

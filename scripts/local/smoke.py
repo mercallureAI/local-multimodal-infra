@@ -1147,9 +1147,26 @@ def run_ocr(model_dir: Path, image: Path, data_dir: Path, timestamp: str, timeou
     )
     assert_rpc_success(status, document, "legacy RPC ocr_recognize documents")
     validate_ocr_documents(document.get("result"), [2], "legacy RPC ocr_recognize documents")
-    save_json(out, {"input_image": str(image), "task": payload, "direct": direct, "pages": pages, "document": document})
+
+    # vision_mode: a one-page document is read with gundam tiles in auto mode,
+    # whole in base mode.
+    modes = {}
+    for mode in ("auto", "base"):
+        status, result = rpc_infer(
+            "ocr_recognize",
+            {"model": OCR_MODEL_ID, "images": [page], "vision_mode": mode},
+            f"smoke-ocr-vision-{mode}-{timestamp}",
+            timeout,
+        )
+        assert_rpc_success(status, result, f"legacy RPC ocr_recognize vision_mode {mode}")
+        validate_ocr_documents(result.get("result"), [1], f"legacy RPC ocr_recognize vision_mode {mode}")
+        modes[mode] = result["result"]["documents"][0].get("vision_mode")
+    if modes != {"auto": "gundam", "base": "base"}:
+        raise SmokeError(f"OCR vision_mode: expected auto -> gundam and base -> base, got {modes}")
+    save_json(out, {"input_image": str(image), "task": payload, "direct": direct, "pages": pages,
+                    "document": document, "vision_modes": modes})
     print(f"[smoke] ocr generic={len(generic_text)} chars direct={len(direct_text)} chars, "
-          f"pages mode 2 documents, 2-page document ok; saved {out}")
+          f"pages mode 2 documents, 2-page document, vision_mode auto/base ok; saved {out}")
 
 
 def run_ppocr(model_dir: Path, data_dir: Path, timestamp: str, timeout: float) -> None:

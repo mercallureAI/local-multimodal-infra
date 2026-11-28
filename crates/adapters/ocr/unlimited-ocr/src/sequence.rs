@@ -13,6 +13,8 @@ pub enum Finish {
     Stop,
     /// The token budget ran out.
     Length,
+    /// Repetition was cut out of the text (the guard closed a looping page).
+    Repetition,
 }
 
 /// Layout constants of the package (from its manifest).
@@ -99,6 +101,12 @@ pub struct Sequence {
     state_tok: i64,
     marker_count: i64,
     pub generated: Vec<u32>,
+    /// Ranges of `generated` cut out of the output (repetition).
+    pub excluded: Vec<(usize, usize)>,
+    /// The next token, forced (a page closed by the repetition guard).
+    forced: Option<u32>,
+    /// A loop was cut out.
+    pub repetition: bool,
     max_page_tokens: usize,
     max_new_tokens: usize,
     ngram_size: usize,
@@ -123,26 +131,25 @@ pub struct Limits {
 
 impl Sequence {
     /// `[BOS] + "<PAGE>" + image tokens per page + instruction`.
+    /// `page_tokens`: each page's image token count (273 in base mode, more
+    /// with gundam tiles).
     pub fn new(
         runtime: &PackageRuntime,
         instruction: &[u32],
-        pages: usize,
+        page_tokens: &[usize],
         limits: Limits,
     ) -> Self {
         let mut ids = vec![runtime.bos_token_id];
         let mut image_mask = vec![false];
-        for _ in 0..pages {
+        for &count in page_tokens {
             ids.push(runtime.page_token_id);
             image_mask.push(false);
-            ids.extend(std::iter::repeat_n(
-                runtime.image_token_id,
-                runtime.image_tokens_per_page,
-            ));
-            image_mask.extend(std::iter::repeat_n(true, runtime.image_tokens_per_page));
+            ids.extend(std::iter::repeat_n(runtime.image_token_id, count));
+            image_mask.extend(std::iter::repeat_n(true, count));
         }
         ids.extend_from_slice(instruction);
         image_mask.extend(std::iter::repeat_n(false, instruction.len()));
-        Self::from_ids(runtime, ids, image_mask, pages, limits)
+        Self::from_ids(runtime, ids, image_mask, page_tokens.len(), limits)
     }
 
     pub fn from_ids(
@@ -235,6 +242,9 @@ impl Sequence {
             prompt,
             block_region,
             generated: Vec::new(),
+            excluded: Vec::new(),
+            forced: None,
+            repetition: false,
             max_page_tokens: limits.max_page_tokens,
             max_new_tokens: limits.max_new_tokens.max(1),
             ngram_size: limits.ngram_size,
@@ -381,6 +391,9 @@ impl Sequence {
     /// the n-gram ban and upstream's page-count guard. `None` when every
     /// candidate is banned.
     pub fn pick(&mut self, top_ids: &[i64]) -> Option<u32> {
+        if let Some(token) = self.forced.take() {
+            return Some(token);
+        }
         if self.generated.len() > self.guard_scanned {
             let tail = &self.generated[self.guard_scanned..];
             match tail.iter().rposition(|&t| t == self.page_token) {
@@ -413,9 +426,46 @@ impl Sequence {
             .find(|id| !banned.contains(id))
     }
 
+    /// Cuts `generated[from..]` (a loop) out of the output and closes the
+    /// current page: the next token is `<PAGE>` while pages remain, else the
+    /// end. Decoding goes on from the model's state (its cache keeps the loop,
+    /// the text does not).
+    pub fn cut_repetition(&mut self, from: usize) {
+        let end = self.generated.len();
+        if from < end {
+            self.excluded.push((from, end));
+        }
+        let markers = self.generated[..end]
+            .iter()
+            .filter(|&&t| t == self.page_token)
+            .count();
+        self.forced = Some(if markers < self.pages {
+            self.page_token
+        } else {
+            self.eos_token
+        });
+        self.repetition = true;
+    }
+
+    /// The generated tokens kept for the output.
+    pub fn output_tokens(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.generated.len());
+        let mut next = 0;
+        for &(from, to) in &self.excluded {
+            out.extend_from_slice(&self.generated[next.min(from)..from]);
+            next = next.max(to);
+        }
+        out.extend_from_slice(&self.generated[next.min(self.generated.len())..]);
+        out
+    }
+
     pub fn push(&mut self, token: u32) {
         if token == self.eos_token {
-            self.finish = Some(Finish::Stop);
+            self.finish = Some(if self.repetition {
+                Finish::Repetition
+            } else {
+                Finish::Stop
+            });
             return;
         }
         self.generated.push(token);

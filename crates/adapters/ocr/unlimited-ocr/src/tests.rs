@@ -16,6 +16,7 @@ fn runtime() -> PackageRuntime {
     PackageRuntime {
         image_size: 64,
         image_tokens_per_page: 5,
+        tiles: None,
         image_token_id: IMG,
         page_token_id: PAGE,
         bos_token_id: BOS,
@@ -57,7 +58,8 @@ fn buckets_are_powers_of_two() {
     assert_eq!(bucket_rows(1, 8), 1);
     assert_eq!(bucket_rows(3, 8), 4);
     assert_eq!(bucket_rows(5, 8), 8);
-    assert_eq!(bucket_rows(5, 6), 6);
+    assert_eq!(bucket_rows(5, 6), 4);
+    assert_eq!(bucket_rows(7, 7), 4);
     assert_eq!(bucket_region(288, 512), 512);
     assert_eq!(bucket_region(832, 512), 1024);
     assert_eq!(bucket_region(2048, 512), 2048);
@@ -74,7 +76,7 @@ fn limits() -> Limits {
 
 /// `[BOS, PAGE, 5 x IMG, PAGE, 5 x IMG, 13, 14]`: 15 tokens.
 fn two_pages() -> Sequence {
-    Sequence::new(&runtime(), &[13, 14], 2, limits())
+    Sequence::new(&runtime(), &[13, 14], &[5, 5], limits())
 }
 
 #[test]
@@ -194,7 +196,7 @@ fn token_budget_ends_with_length() {
     let mut seq = Sequence::new(
         &runtime(),
         &[13],
-        1,
+        &[5],
         Limits {
             max_new_tokens: 2,
             ..limits()
@@ -341,7 +343,10 @@ fn python_runtime_parity_if_env_set() {
         })
         .collect::<Vec<_>>();
     let mut adapter = load(&model_dir, BTreeMap::new());
-    let out = adapter.recognize(&documents).expect("ocr");
+    // The Python runtime's reference is base mode.
+    let out = adapter
+        .recognize_with(&documents, OcrVisionMode::Base)
+        .expect("ocr");
     report(&adapter, "parity");
     let tokenizer = Tokenizer::from_file(&adapter.artifacts().tokenizer).unwrap();
     let mut mismatched = Vec::new();
@@ -439,6 +444,14 @@ fn pages_dir_if_env_set() {
         &adapter,
         &format!("one document ({:.1}s)", started.elapsed().as_secs_f64()),
     );
+    eprintln!(
+        "  document: {} retried {} finish {:?}, {} tokens, pages {}",
+        if out[0].gundam { "gundam" } else { "base" },
+        out[0].retried,
+        out[0].finish,
+        out[0].generated_tokens,
+        out[0].pages.len()
+    );
     assert_eq!(out[0].pages.len(), pages.len());
     let separate = pages
         .iter()
@@ -461,5 +474,80 @@ fn pages_dir_if_env_set() {
             let name = page.file_stem().unwrap().to_string_lossy();
             std::fs::write(dir.join(format!("{name}.txt")), &doc.text).unwrap();
         }
+    }
+}
+
+/// Every image of `LOCAL_UNLIMITED_OCR_PAGES_DIR` as its own document in
+/// `LOCAL_UNLIMITED_OCR_VISION_MODE` (auto, base or gundam; default auto):
+/// how each was read (mode, retry, finish) and the timings;
+/// `LOCAL_UNLIMITED_OCR_OUT_DIR` keeps the texts.
+#[test]
+fn vision_mode_pages_if_env_set() {
+    let (Ok(model_dir), Ok(pages_dir)) = (
+        std::env::var("LOCAL_UNLIMITED_OCR_MODEL_DIR"),
+        std::env::var("LOCAL_UNLIMITED_OCR_PAGES_DIR"),
+    ) else {
+        return;
+    };
+    let mode = OcrVisionMode::parse(
+        std::env::var("LOCAL_UNLIMITED_OCR_VISION_MODE")
+            .ok()
+            .map(serde_json::Value::String)
+            .as_ref(),
+    )
+    .expect("vision mode");
+    let out_dir = std::env::var_os("LOCAL_UNLIMITED_OCR_OUT_DIR").map(PathBuf::from);
+    let mut pages = std::fs::read_dir(&pages_dir)
+        .expect("read pages dir")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("png" | "jpg" | "jpeg" | "bmp")
+            )
+        })
+        .collect::<Vec<_>>();
+    pages.sort();
+    let mut adapter = load(&model_dir, BTreeMap::new());
+    let documents = pages
+        .iter()
+        .cloned()
+        .map(|page| vec![Page::Path(page)])
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let out = adapter.recognize_with(&documents, mode).expect("ocr");
+    report(
+        &adapter,
+        &format!(
+            "{} ({:.1}s)",
+            mode.as_str(),
+            started.elapsed().as_secs_f64()
+        ),
+    );
+    for (page, doc) in pages.iter().zip(&out) {
+        eprintln!(
+            "  {:28} {:6} retried {:5} finish {:10} {:5} tokens {:6} chars",
+            page.file_stem().unwrap().to_string_lossy(),
+            if doc.gundam { "gundam" } else { "base" },
+            doc.retried,
+            format!("{:?}", doc.finish),
+            doc.generated_tokens,
+            doc.text.chars().count()
+        );
+    }
+    if let Some(dir) = out_dir {
+        std::fs::create_dir_all(&dir).unwrap();
+        for (page, doc) in pages.iter().zip(&out) {
+            let name = page.file_stem().unwrap().to_string_lossy();
+            std::fs::write(dir.join(format!("{name}.txt")), &doc.text).unwrap();
+        }
+    }
+    // A dense page can hold more text than the token budget (Length): only
+    // never-ending pages would be a problem, and the guard ends loops.
+    for (page, doc) in pages.iter().zip(&out) {
+        assert!(!doc.text.is_empty(), "{} has no text", page.display());
     }
 }
