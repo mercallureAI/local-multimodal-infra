@@ -62,7 +62,7 @@ package, export it locally from the source model as its doc shows.
 | Model | What | Precision | Get it | Hardware |
 | --- | --- | --- | --- | --- |
 | `ppocrv5-mobile-onnx` | PP-OCRv5 text lines: scene text, UIs, name tags; also reads the text in images under moderation | FP32 | download | CPU / GPU |
-| `unlimited-ocr-onnx` | Unlimited-OCR whole pages: layout boxes, HTML tables | FP16 + INT8 experts | export | GPU only |
+| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 documents of one or more pages, several in parallel: layout boxes, HTML tables | FP16 + INT8 experts | export | GPU only |
 
 ### Content moderation · [docs](docs/models/moderation.md)
 
@@ -258,7 +258,7 @@ Upstream code this project ports or follows:
 - [QwenAudio/Fun-ASR](https://github.com/QwenAudio/Fun-ASR): Fun-ASR-Nano's model structure, prompt and inference flow.
 - [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics): YOLO preprocessing, output decoding and the COCO labels.
 - [PaddlePaddle/PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR): PP-OCRv5, DB detection post-processing and CTC decoding.
-- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR): preprocessing, prompt, R-SWA and the no-repeat sampling.
+- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR) (Unlimited-OCR-2): preprocessing, the multi-page prompt, SR-SWA, the page guard and the no-repeat sampling.
 - [index-tts/index-tts](https://github.com/index-tts/index-tts), [DakeQQ/Text-to-Speech-TTS-ONNX](https://github.com/DakeQQ/Text-to-Speech-TTS-ONNX): IndexTTS and its ONNX export and inference.
 - [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS): Qwen3-TTS (`qwen-tts`), the reference for the export and its checks.
 - [PaddlePaddle/PaddleSpeech](https://github.com/PaddlePaddle/PaddleSpeech), [wetext-rs](https://github.com/SpenserCai/wetext-rs) ([wetext](https://github.com/pengzhendong/wetext)), [jieba-rs](https://github.com/messense/jieba-rs): the Mandarin TTS frontend (see [implementation notes](docs/implementation-notes.md#mandarin-text-frontend-zh-tts-frontend)).

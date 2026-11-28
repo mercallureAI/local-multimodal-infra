@@ -99,7 +99,7 @@ pub use io_binding::{
     PinnedCudaF32IoBinding, PinnedCudaIoBinding, ResidentBindingOutputs, ResidentCudaTensor,
     ResidentIoBinding, ResidentTensorInput,
 };
-pub use shared_kv::{SharedKvBinding, SharedKvPair};
+pub use shared_kv::{SharedKvBinding, SharedKvLayer, SharedKvPair};
 pub use static_binding::{FixedTensorSpec, StaticIoBinding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

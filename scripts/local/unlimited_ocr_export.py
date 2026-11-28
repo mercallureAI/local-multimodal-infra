@@ -1,46 +1,58 @@
-"""Export baidu/Unlimited-OCR from its PyTorch checkpoint to the LOCAL CUDA package.
+"""Export baidu/Unlimited-OCR-2 from its PyTorch checkpoint to the LOCAL CUDA package.
 
-The package read by ``crates/adapters/ocr/unlimited-ocr`` has two graphs:
+The package read by ``crates/adapters/ocr/unlimited-ocr`` has three graphs:
 
 * ``unlimited_ocr_vision.onnx``: ``pixel_values [N,3,1024,1024]`` (base mode,
-  normalized with mean = std = 0.5) to ``image_features [N,273,1280]``. Each
-  page is 16x16 projected SAM+CLIP features, one ``image_newline`` per row and
-  a trailing ``view_seperator``: the 273 image-token embeddings of the prompt.
-* ``unlimited_ocr_prefill.onnx`` / ``unlimited_ocr_decode.onnx``: DeepSeek-V2
-  steps over the prompt (any length, image embeddings spliced in) and over one
-  generated token (static shapes). Every layer reads
-  ``past_key_values.{l}.{key,value}`` and writes ``present.{l}.{key,value}`` of
-  the same fixed ``[1,10,capacity,128]`` shape: the new tokens' K/V are
-  scattered into the slots named by ``write_index``, so the runtime binds past
-  and present of both graphs to one device buffer. Attention covers the whole
-  buffer plus ``attention_bias`` (0 or -inf per slot), which lets the caller
-  express the causal prefill and upstream's R-SWA decode (the prompt KV stays,
-  generated tokens share a ring of ``sliding_window_size`` slots). ``logits``
-  are for the last input position only. Both graphs reference one weight file
-  (``unlimited_ocr_llm.data``), listed in the manifest so the runtime uploads
-  it once and hands it to both sessions.
+  normalized with mean = std = 0.5) to ``image_features [N,273,1280]``: per
+  page 16x16 projected SAM+CLIP features, an ``image_newline`` per row and a
+  trailing ``view_seperator``.
+* ``unlimited_ocr_prefill.onnx`` / ``unlimited_ocr_decode.onnx``: one step of
+  the DeepSeek-V2 MoE decoder with SR-SWA attention, over ``L`` prompt tokens
+  of one cache row (``row``), or over one token of each of ``B`` rows.
 
-Precision: LLM linear weights are FP16 (FP16 GEMMs); the residual stream,
-RMSNorm, router, attention and KV cache stay FP32. Routed experts (~5.2 GB of
-the 5.6 GB LLM in FP16) are by default int8 (symmetric per output channel,
-CUTLASS-prepacked by ONNX Runtime's own quantizer) and run through
-``com.microsoft.QMoE`` in both graphs; ``--expert-precision fp16`` keeps them
-FP16. Routed experts run
-as upstream's ``greedy`` gate with ``norm_topk_prob=False`` (softmax top-6, not
-renormalized): ONNX Runtime's fused ``com.microsoft.MoE`` in prefill, and in
-decode a gather of the six selected experts, which is ~10x faster for a single
-token than the fused kernel.
+Cache. Every layer reads ``past.{l}.{key,value}`` ``[B,10,C,128]`` (FP16)
+and ``past.{l}.router`` ``[B,1,C,128]`` (FP32) and writes ``present.*`` of the same
+shape: the step's keys / values / router keys are written with ``ScatterND``
+at ``(row, head, write_index)``, so the runtime binds past and present to one
+device buffer shared by both graphs. ``C = R + 128``: slots ``[0, R)`` hold
+the positions ``[0, R)`` of each row (its prompt, rounded up to a 32-token
+block, and the first generated tokens that fall in that block), slots
+``[R, R+128)`` a ring of the last 128 generated positions. ``R`` is a multiple
+of 32 and at least 512 (16 blocks).
 
-The source is the ``baidu/Unlimited-OCR`` checkpoint, verified at revision
-``07dea832e22aefee32ad281d4b80551282e1c168``.
+SR-SWA. Each query attends to its 128-token local window (``local_mask``,
+no bias) and to the 12 best "remote" 32-token blocks of slots ``[0, R)``
+among its candidates (``remote_mask``: blocks at least 4 blocks before the
+query's own, restricted to image blocks of the query's page; the runtime
+builds both masks, upstream's Page Gate). Block summaries are the
+``head_cls`` softmax pooling of the router keys inside the block; the router
+scores them with its own query, keeps the top 16, runs 1.5-entmax over them
+and reads the first 12 candidates with a ``log(prior)`` bias (mean-centered),
+which is upstream's inference router (vLLM ``unlimited_page2d_dash``). Both the
+attention and the router use the page-2D RoPE: ``rope_tok`` (position inside
+the page bucket) and ``rope_page`` (the page, folded mod 2), computed by the
+runtime.
 
-``parity`` compares the package with the upstream PyTorch model on an image:
-vision features, prefill logits and a greedy decode long enough to cross the
-R-SWA ring.
+Outputs: ``top_values`` / ``top_ids`` ``[B,32]``, the 32 best logits of the
+last position of each row (greedy decoding with the no-repeat-ngram ban and
+the page-count guard needs no more).
 
-Environment (upstream pins): Python 3.11, ``torch==2.10.0`` (CPU build is
-enough), ``torchvision==0.25.0``, ``transformers==4.57.1``, plus ``onnx
-onnxruntime-gpu==1.30.0 einops addict easydict safetensors pillow``.
+Precision: LLM linear weights FP16 (FP16 GEMMs), residual stream, norms,
+router and attention FP32, KV cache FP16. Routed experts int8 (symmetric per
+output channel, CUTLASS-prepacked by ONNX Runtime's quantizer) through
+``com.microsoft.QMoE``; ``--expert-precision fp16`` keeps them FP16.
+
+The source is the ``baidu/Unlimited-OCR-2`` checkpoint, verified at revision
+``cb16b920ec2249c4b280f3aa67942e00b5099122``.
+
+``reference`` saves upstream ``infer``'s tokens for documents; ``parity`` runs
+the package on them through the same host logic as the Rust runtime
+(``Sequence`` / ``OnnxPackage.generate`` below) and compares the texts (box
+coordinates ignored, they may differ by 1/1000); ``run`` decodes documents.
+
+Environment: ``nix develop .#ocr-export`` (scripts/local/requirements/
+unlimited-ocr-export.txt: torch 2.10, transformers 4.52.1 as upstream,
+onnx, onnxruntime-gpu 1.31).
 """
 
 from __future__ import annotations
@@ -60,7 +72,9 @@ from typing import Any
 
 
 ADAPTER = "unlimited_ocr"
-MANIFEST_SCHEMA = "local.unlimited_ocr.package.v1"
+MANIFEST_SCHEMA = "local.unlimited_ocr.package.v2"
+SOURCE_REPO = "baidu/Unlimited-OCR-2"
+SOURCE_REVISION = "cb16b920ec2249c4b280f3aa67942e00b5099122"
 VISION_GRAPH = "unlimited_ocr_vision.onnx"
 PREFILL_GRAPH = "unlimited_ocr_prefill.onnx"
 DECODE_GRAPH = "unlimited_ocr_decode.onnx"
@@ -69,13 +83,30 @@ IMAGE_SIZE = 1024
 GRID = 16  # 1024 / 16 (SAM patch) / 4 (downsample)
 IMAGE_TOKENS = (GRID + 1) * GRID + 1
 IMAGE_TOKEN_ID = 128815
+PAGE_TOKEN_ID = 128827
 BOS_TOKEN_ID = 0
 EOS_TOKEN_ID = 1
-PROMPT = "<image>document parsing."
+INSTRUCTION = "Multi page parsing."
 NO_REPEAT_NGRAM_SIZE = 35
-NGRAM_WINDOW = 128
+NGRAM_WINDOW_PAGE = 128  # one page
+NGRAM_WINDOW_DOCUMENT = 1024  # several pages (upstream's evaluation setup)
+MAX_PAGE_TOKENS = 8192
+# SR-SWA (config.sparse_attention_config, checked at export).
+BLOCK = 32
+LOCAL_BLOCKS = 4
+LOCAL_WINDOW = BLOCK * LOCAL_BLOCKS
+RING = LOCAL_WINDOW
+TOP_M = 16
+TOP_K = 12
+MIN_BLOCKS = TOP_M
+OUT_TOP = 32
 OPSET = 18
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "config.json")
+# Finite "minus infinity" for the attention mask (upstream _MASK_NEG) and the
+# entmax input of non-candidates (upstream _ENTMAX_NEG).
+MASK_NEG = -1.0e9
+ENTMAX_NEG = -1.0e4
+ACT_CLAMP = 1.0e4
 
 
 def _lazy_imports():
@@ -90,54 +121,270 @@ def _lazy_imports():
 # ---------------------------------------------------------------------------
 
 
-def load_upstream(source: Path):
+def load_upstream(source: Path, dtype: str = "fp32", device: str = "cpu"):
     torch, _, _ = _lazy_imports()
     transformers = importlib.import_module("transformers")
     model = transformers.AutoModel.from_pretrained(
         str(source),
         trust_remote_code=True,
         use_safetensors=True,
-        torch_dtype=torch.float32,
+        torch_dtype=torch.float32 if dtype == "fp32" else torch.bfloat16,
         attn_implementation="eager",
     )
     model.eval()
-    # Not in the checkpoint ("newly initialized"): the export bakes it, so it
-    # must be the arange the CLIP embeddings expect.
     position_ids = model.model.vision_model.embeddings.position_ids
-    if not torch.equal(position_ids.flatten(), torch.arange(position_ids.numel())):
+    if not torch.equal(position_ids.flatten().long(), torch.arange(position_ids.numel())):
         raise RuntimeError("CLIP position_ids buffer is not arange; the checkpoint loaded incorrectly")
+    if device != "cpu":
+        model = model.to(device)
     tokenizer = transformers.AutoTokenizer.from_pretrained(str(source), trust_remote_code=True)
     return model, tokenizer
 
 
-def prompt_ids(tokenizer, pages: int = 1) -> tuple[list[int], list[bool]]:
-    """Upstream ``infer`` (base mode) / ``infer_multi`` prompt layout."""
-    before, after = PROMPT.split("<image>")
-    ids: list[int] = []
-    mask: list[bool] = []
-    head = tokenizer.encode(before, add_special_tokens=False)
-    ids += head
-    mask += [False] * len(head)
-    ids += [IMAGE_TOKEN_ID] * (IMAGE_TOKENS * pages)
-    mask += [True] * (IMAGE_TOKENS * pages)
-    tail = tokenizer.encode(after, add_special_tokens=False)
-    ids += tail
-    mask += [False] * len(tail)
-    return [BOS_TOKEN_ID] + ids, [False] + mask
+def sparse_settings(config) -> dict[str, Any]:
+    """The SR-SWA inference settings; refuses checkpoints the graphs do not implement.
+
+    Read from the checkpoint's own config.json: constructing the model rewrites
+    ``config.sparse_attention_config`` with the training router's live state
+    (upstream's inference uses a snapshot taken before, ``_CKPT_SP``).
+    """
+    sp = json.loads((Path(config._name_or_path) / "config.json").read_text(encoding="utf-8"))["sparse_attention_config"]
+    expected = {
+        "use_sparse_attention": True,
+        "training_stage": "dash",
+        "dash_stage0": "head_cls",
+        "dash_image_only": True,
+        "image_bucket_constraint": True,
+        "sparse_block_size": BLOCK,
+        "sparse_local_block": LOCAL_BLOCKS,
+        "dash_topk_blocks": TOP_K,
+        "sparse_index_dim": 128,
+        "sparse_num_index_heads": 1,
+        "sparse_main_rope_mode": "page2d",
+        "sparse_rope_mode": "page2d",
+        "sparse_rope_page_pairs": 1,
+        "sparse_rope_page_mod": 2,
+        "sparse_rope_page_span": 0,
+        "sparse_rope_tok_freq_mode": "resample",
+        "sparse_main_rope_tok_freq_mode": "resample",
+        "image_token_id": IMAGE_TOKEN_ID,
+        "page_token_id": PAGE_TOKEN_ID,
+    }
+    actual = {key: sp.get(key) for key in expected}
+    if actual != expected:
+        raise RuntimeError(f"unsupported sparse_attention_config {actual}; the export implements {expected}")
+    if any(f != 1 for f in sp["sparse_attention_freq"]):
+        raise RuntimeError("the export assumes SR-SWA in every layer")
+    layers = config.num_hidden_layers
+    scales = sp.get("dash_scale_per_layer") or [sp["dash_scaling_factor"]] * layers
+    floors = sp.get("dash_floor_per_layer") or [sp["dash_prior_floor"]] * layers
+    return {
+        "tok_theta": float(sp["sparse_rope_tok_theta"]),
+        "page_theta": float(sp["sparse_rope_page_theta"]),
+        "sigma": float(sp.get("dash_sigma", 1.0)),
+        "idx_scale": [float(s) / math.sqrt(128) for s in scales],
+        "floor": [float(f) for f in floors],
+    }
 
 
-def preprocess(image_path: Path):
-    """Upstream base mode: pad to 1024 with the mean colour, normalize to [-1, 1]."""
-    torch, _, _ = _lazy_imports()
-    from PIL import Image, ImageOps
+def check_routing(config) -> None:
+    """The graphs implement upstream's ``greedy`` softmax MoE gate without
+    top-k renormalization or scaling; refuse checkpoints configured otherwise."""
+    expected = {
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+        "norm_topk_prob": False,
+        "routed_scaling_factor": 1.0,
+    }
+    actual = {key: getattr(config, key, value) for key, value in expected.items()}
+    if actual != expected:
+        raise RuntimeError(f"unsupported MoE routing {actual}; the export implements {expected}")
 
-    image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
-    padded = ImageOps.pad(image, (IMAGE_SIZE, IMAGE_SIZE), color=(127, 127, 127))
-    import numpy as np
 
-    array = np.asarray(padded, dtype=np.float32) / 255.0
-    array = (array - 0.5) / 0.5
-    return torch.from_numpy(array.transpose(2, 0, 1).copy()).unsqueeze(0)
+# ---------------------------------------------------------------------------
+# Host logic (mirrored by the Rust runtime)
+# ---------------------------------------------------------------------------
+
+
+def prompt_ids(tokenizer, pages: int) -> tuple[list[int], list[bool]]:
+    """Upstream ``infer`` base mode: ``[BOS] + "<PAGE><image>" * pages + instruction``."""
+    page = tokenizer.encode("<PAGE>", add_special_tokens=False)
+    if page != [PAGE_TOKEN_ID]:
+        raise RuntimeError(f"<PAGE> tokenizes to {page}")
+    ids, mask = [BOS_TOKEN_ID], [False]
+    for _ in range(pages):
+        ids += [PAGE_TOKEN_ID] + [IMAGE_TOKEN_ID] * IMAGE_TOKENS
+        mask += [False] + [True] * IMAGE_TOKENS
+    tail = tokenizer.encode(INSTRUCTION, add_special_tokens=False)
+    return ids + tail, mask + [False] * len(tail)
+
+
+def round_up(value: int, step: int) -> int:
+    return -(-value // step) * step
+
+
+class Sequence:
+    """One document (one or more pages) decoded in one cache row.
+
+    Holds everything upstream derives from the token ids: the page-2D RoPE
+    coordinates and their decode state machine, the image page of every prompt
+    block (Page Gate), the no-repeat-ngram and page-count state.
+    """
+
+    def __init__(self, ids: list[int], pages: int, max_page_tokens: int = MAX_PAGE_TOKENS,
+                 max_new_tokens: int | None = None, ngram_window: int | None = None):
+        self.ids = list(ids)
+        self.pages = pages
+        self.prompt = len(ids)
+        self.block_region = round_up(self.prompt, BLOCK)
+        p = self.prompt
+        cum, c = [], 0
+        for t in ids:
+            c += t == PAGE_TOKEN_ID
+            cum.append(c)
+        last_img = max(i for i, t in enumerate(ids) if t == IMAGE_TOKEN_ID)
+        self.prompt_pages = cum[last_img]
+        in_prefill = [i <= last_img for i in range(p)]
+        page = [max(0, cum[i] if in_prefill[i] else cum[i] - self.prompt_pages) for i in range(p)]
+        self.n_pg = max(page) + 1
+        counts = [0] * self.n_pg
+        tok = []
+        for k in page:
+            tok.append(counts[k])
+            counts[k] += 1
+        self.pf_cnt = [0] * self.n_pg
+        for i, k in enumerate(page):
+            if in_prefill[i]:
+                self.pf_cnt[k] += 1
+        self.rope_tok = tok
+        self.rope_page = page
+        # Page of each prompt token as a query (upstream's page-scoped prefill):
+        # image tokens and markers of page k -> k, BOS and the instruction -> -1.
+        self.query_page = [
+            (cum[i] - 1 if in_prefill[i] else cum[i] - 1 - self.prompt_pages) for i in range(p)
+        ]
+        self.query_page = [q if q >= 0 else -1 for q in self.query_page]
+        # Image pages held by each prompt block (min, max), -1 for none.
+        nblk = self.block_region // BLOCK
+        self.block_pages: list[tuple[int, int]] = []
+        for b in range(nblk):
+            pg = [cum[i] - 1 for i in range(b * BLOCK, min(p, (b + 1) * BLOCK)) if ids[i] == IMAGE_TOKEN_ID]
+            self.block_pages.append((min(pg), max(pg)) if pg else (-1, -1))
+        # Decode state.
+        self.state_page = page[-1]
+        self.state_tok = tok[-1]
+        self.marker_count = cum[-1]
+        self.generated: list[int] = []
+        self.max_page_tokens = max_page_tokens
+        self.max_new_tokens = max_new_tokens or max_page_tokens * pages
+        self.ngram_window = ngram_window or (NGRAM_WINDOW_DOCUMENT if pages > 1 else NGRAM_WINDOW_PAGE)
+        self.guard = {"marker_cum": 0, "scanned": 0, "page_len": 0}
+        self.done = False
+
+    # -- positions and slots ---------------------------------------------
+    def position(self) -> int:
+        """Position of the next token fed to decode (the last generated one)."""
+        return self.prompt + len(self.generated) - 1
+
+    def slot(self, position: int, region: int) -> int:
+        if position < self.block_region:
+            return position
+        return region + (position - self.block_region) % RING
+
+    def local_slots(self, position: int, region: int) -> list[int]:
+        lo = max(0, position - LOCAL_WINDOW + 1)
+        return [self.slot(q, region) for q in range(lo, position + 1)]
+
+    # -- Page Gate ---------------------------------------------------------
+    def _remote(self, position: int, nblk: int, query_page: int) -> list[bool]:
+        """Candidate remote blocks of the query at ``position``."""
+        qblk = position // BLOCK
+        own = len(self.block_pages)
+        remote = [b <= qblk - LOCAL_BLOCKS and b < own for b in range(nblk)]
+        same = [remote[b] and query_page >= 0 and self.block_pages[b][0] <= query_page <= self.block_pages[b][1]
+                for b in range(nblk)]
+        return same if any(same) else remote
+
+    def prefill_masks(self, start: int, end: int, capacity: int, region: int):
+        import numpy as np
+
+        nblk = region // BLOCK
+        local = np.zeros((end - start, capacity), dtype=bool)
+        remote = np.zeros((end - start, nblk), dtype=bool)
+        for r, q in enumerate(range(start, end)):
+            local[r, max(0, q - LOCAL_WINDOW + 1): q + 1] = True
+            qp = self.query_page[q]
+            # Upstream: a page-k query that sees no own-page block falls back to all blocks.
+            if qp >= 0 and not any(lo <= qp <= hi for lo, hi in self.block_pages):
+                qp = -1
+            remote[r] = self._remote(q, nblk, qp)
+        return local, remote
+
+    def decode_inputs(self, capacity: int, region: int):
+        """Feeds the last generated token: advances the RoPE state machine and
+        returns (token, rope_tok, rope_page, slot, local, remote)."""
+        import numpy as np
+
+        token = self.generated[-1]
+        position = self.position()
+        if token == PAGE_TOKEN_ID:
+            self.state_page = min(self.state_page + 1, self.n_pg - 1)
+            self.state_tok = self.pf_cnt[self.state_page]
+            self.marker_count += 1
+        else:
+            self.state_tok += 1
+        query_page = self.marker_count - 1 - self.prompt_pages
+        if query_page >= 0 and not any(lo <= query_page <= hi for lo, hi in self.block_pages):
+            query_page = -1
+        local = np.zeros(capacity, dtype=bool)
+        local[self.local_slots(position, region)] = True
+        remote = np.array(self._remote(position, region // BLOCK, query_page), dtype=bool)
+        return token, self.state_tok, self.state_page, self.slot(position, region), local, remote
+
+    # -- sampling ----------------------------------------------------------
+    def banned(self) -> set[int]:
+        """Upstream ``_uocr_no_repeat_ngram`` on the generated ids."""
+        gen, n = self.generated, NO_REPEAT_NGRAM_SIZE
+        if len(gen) < n:
+            return set()
+        prefix = tuple(gen[-(n - 1):])
+        start = max(0, len(gen) - self.ngram_window)
+        return {gen[i + n - 1] for i in range(start, len(gen) - n + 1) if tuple(gen[i:i + n - 1]) == prefix}
+
+    def pick(self, values, ids) -> int:
+        """Greedy choice from the row's top logits with upstream's n-gram ban and
+        page-count guard (``_uocr_page_count_guard``)."""
+        st = self.guard
+        gen = self.generated
+        if len(gen) > st["scanned"]:
+            tail = gen[st["scanned"]:]
+            m = tail.count(PAGE_TOKEN_ID)
+            if m:
+                st["marker_cum"] += m
+                st["page_len"] = tail[::-1].index(PAGE_TOKEN_ID)
+            else:
+                st["page_len"] += len(tail)
+            st["scanned"] = len(gen)
+        banned = self.banned()
+        mc = st["marker_cum"]
+        if mc > self.pages:
+            return EOS_TOKEN_ID
+        if 0 < self.max_page_tokens <= st["page_len"]:
+            return PAGE_TOKEN_ID if mc < self.pages else EOS_TOKEN_ID
+        if mc < self.pages:
+            banned = banned | {EOS_TOKEN_ID}
+        for value, token in zip(values, ids):
+            if int(token) not in banned:
+                return int(token)
+        raise RuntimeError("all top logits are banned")
+
+    def push(self, token: int) -> None:
+        if token == EOS_TOKEN_ID:
+            self.done = True
+            return
+        self.generated.append(token)
+        if len(self.generated) >= self.max_new_tokens:
+            self.done = True
 
 
 # ---------------------------------------------------------------------------
@@ -146,13 +393,8 @@ def preprocess(image_path: Path):
 
 
 def keep_norms_fp32(module) -> None:
-    """Runs every normalization layer of an FP16 module in FP32.
-
-    SAM's ``LayerNorm2d`` computes mean and variance with plain tensor ops, so
-    in FP16 they lose precision (and can overflow); ``nn.LayerNorm`` likewise
-    exports as an FP16 ``LayerNormalization``. Convolutions and matmuls stay
-    FP16.
-    """
+    """Runs every normalization layer of an FP16 module in FP32 (SAM's
+    LayerNorm2d loses precision and can overflow in FP16)."""
     torch, nn, _ = _lazy_imports()
     for child in module.modules():
         if isinstance(child, nn.LayerNorm) or type(child).__name__ == "LayerNorm2d":
@@ -165,26 +407,14 @@ def keep_norms_fp32(module) -> None:
             child.forward = forward
 
 
-def check_routing(config) -> None:
-    """The graphs implement upstream's ``greedy`` softmax gate without top-k
-    renormalization or scaling; refuse checkpoints configured otherwise."""
-    expected = {
-        "scoring_func": "softmax",
-        "topk_method": "greedy",
-        "norm_topk_prob": False,
-        "routed_scaling_factor": 1.0,
-    }
-    actual = {key: getattr(config, key, value) for key, value in expected.items()}
-    if actual != expected:
-        raise RuntimeError(f"unsupported MoE routing {actual}; the export implements {expected}")
-
-
 def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bool = True):
     torch, nn, F = _lazy_imports()
     config = model.config
     inner = model.model
+    settings = None
     if build_llm:
         check_routing(config)
+        settings = sparse_settings(config)
 
     class Vision(nn.Module):
         def __init__(self):
@@ -230,7 +460,6 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
 
         @staticmethod
         def symbolic(g, hidden, router_logits, fc1, fc2, fc3, top_k):
-            # Bias inputs are placeholders, dropped to "" after export.
             return g.op(
                 "com.microsoft::MoE",
                 hidden,
@@ -273,6 +502,21 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
                 expert_weight_bits_i=8,
             )
 
+    class ScatterRows(torch.autograd.Function):
+        """``ScatterND(data, indices, updates)``: written in place when the
+        runtime binds the output to the input's memory."""
+
+        @staticmethod
+        def forward(ctx, data, indices, updates):
+            out = data.clone()
+            idx = indices.reshape(-1, indices.shape[-1])
+            out[tuple(idx[:, i] for i in range(idx.shape[1]))] = updates.reshape(idx.shape[0], -1).to(out.dtype)
+            return out
+
+        @staticmethod
+        def symbolic(g, data, indices, updates):
+            return g.op("ScatterND", data, indices, updates)
+
     def half(weight):
         return nn.Parameter(weight.detach().to(torch.float16).clone(), requires_grad=False)
 
@@ -288,8 +532,8 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
         return torch.stack(packed).contiguous(), torch.stack(scales).to(torch.float16).contiguous()
 
     def half_t(weight):
-        """``[out, in]`` Linear weight stored ``[in, out]``: ``x @ w`` exports a
-        MatMul on the parameter itself, so its name is the same in every graph."""
+        """``[out, in]`` Linear weight stored ``[in, out]`` (the MatMul reads the
+        parameter itself, so its name is the same in every graph)."""
         return half(weight.t().contiguous())
 
     def full(weight):
@@ -301,6 +545,25 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
 
     def linear16(x16, weight_t):
         return torch.matmul(x16, weight_t)
+
+    def rotate_half(x):
+        half_dim = x.shape[-1] // 2
+        return torch.cat((-x[..., half_dim:], x[..., :half_dim]), dim=-1)
+
+    def entmax15_sorted(xv):
+        """1.5-entmax of rows already sorted in descending order (upstream
+        ``entmax15``; the sort is TopK's)."""
+        x = (xv - xv[..., :1]) / 2
+        m = x.shape[-1]
+        rho = torch.arange(1, m + 1, dtype=x.dtype)
+        mean = x.cumsum(-1) / rho
+        mean_sq = (x * x).cumsum(-1) / rho
+        ss = rho * (mean_sq - mean * mean)
+        delta = (1 - ss) / rho
+        tau = mean - torch.sqrt(torch.clamp(delta, min=0.0))
+        support = (tau <= x).to(torch.int64).sum(-1, keepdim=True).clamp(min=1)
+        tau_star = tau.gather(-1, support - 1)
+        return torch.clamp(x - tau_star, min=0.0) ** 2
 
     class Mlp(nn.Module):
         """SwiGLU FFN with FP16 GEMMs; the gate product is formed in FP32."""
@@ -338,25 +601,14 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
                 self.fc3 = half(up)
             self.shared = Mlp(moe.shared_experts)
 
-        def forward(self, x, decode):
-            flat = x.view(-1, x.shape[-1])
+        def forward(self, x):
+            flat = x.reshape(-1, x.shape[-1])
             logits = torch.matmul(flat, self.router)
             flat16 = flat.half()
             if self.int8:
                 routed = QuantRoutedExperts.apply(
                     flat16, logits.half(), self.fc1, self.fc1_scales, self.fc2, self.fc2_scales, self.top_k
                 ).float()
-            elif decode:
-                # One token: run only the selected experts (torch weight layout,
-                # so the gathered [k, out, in] blocks multiply a column vector).
-                weights, experts = torch.topk(logits.softmax(dim=-1), k=self.top_k, dim=-1, sorted=False)
-                ids = experts.view(-1)
-                column = flat16.view(-1, 1)
-                gate = torch.matmul(self.fc1.index_select(0, ids), column).float()
-                up = torch.matmul(self.fc3.index_select(0, ids), column).float()
-                act = (F.silu(gate) * up).half()
-                out = torch.matmul(self.fc2.index_select(0, ids), act).float()
-                routed = (out * weights.view(-1, 1, 1)).sum(dim=0).view(1, -1)
             else:
                 routed = RoutedExperts.apply(flat16, logits.half(), self.fc1, self.fc2, self.fc3, self.top_k).float()
             return (routed + self.shared(flat16)).view(x.shape)
@@ -366,13 +618,14 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             super().__init__()
             self.mlp = Mlp(mlp)
 
-        def forward(self, x, decode):
+        def forward(self, x):
             return self.mlp(x.half())
 
     class Layer(nn.Module):
-        def __init__(self, layer):
+        def __init__(self, layer, index):
             super().__init__()
             attn = layer.self_attn
+            router = attn.dash_router
             self.eps = layer.input_layernorm.variance_epsilon
             self.input_norm = full(layer.input_layernorm.weight)
             self.post_norm = full(layer.post_attention_layernorm.weight)
@@ -381,85 +634,159 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             self.v = half_t(attn.v_proj.weight)
             self.o = half_t(attn.o_proj.weight)
             self.heads = config.num_attention_heads
-            self.kv_heads = config.num_key_value_heads
             self.head_dim = attn.head_dim
-            assert self.heads == self.kv_heads, "the export assumes MHA (no KV-head grouping)"
+            assert self.heads == config.num_key_value_heads, "the export assumes MHA (no KV-head grouping)"
+            # Router (DashAttention): single-head index projections with
+            # Gemma RMSNorm (scale 1 + weight) and the learned block-summary query.
+            self.rq = half_t(router.q_proj.weight)
+            self.rk = half_t(router.k_proj.weight)
+            self.rq_norm = full(1.0 + router.q_norm.weight.detach().float())
+            self.rk_norm = full(1.0 + router.k_norm.weight.detach().float())
+            self.r_eps = router.q_norm.eps
+            self.head_cls = full(router.head_cls)
+            self.index_dim = router.index_dim
+            self.idx_scale = settings["idx_scale"][index]
+            self.floor = settings["floor"][index]
+            self.sigma = settings["sigma"]
             self.mlp = Moe(layer.mlp) if hasattr(layer.mlp, "experts") else DenseMlp(layer.mlp)
 
-        def forward(self, hidden, cos, sin, index, bias, past_key, past_value, decode):
-            seq = 1 if decode else hidden.shape[1]
+        def norm_router(self, x, weight):
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.r_eps)
+            return (x.clamp(-ACT_CLAMP, ACT_CLAMP) * weight).clamp(-ACT_CLAMP, ACT_CLAMP)
+
+        def forward(self, hidden, cos, sin, kv_index, router_index, rows, local_mask, remote_mask,
+                    past_key, past_value, past_router):
+            batch, seq = hidden.shape[0], hidden.shape[1]
             x16 = rms(hidden, self.input_norm, self.eps).half()
 
             def heads(weight):
-                return linear16(x16, weight).float().view(1, seq, self.heads, self.head_dim).transpose(1, 2)
+                return linear16(x16, weight).float().view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
 
             q, k, v = heads(self.q), heads(self.k), heads(self.v)
             q = q * cos + rotate_half(q) * sin
             k = k * cos + rotate_half(k) * sin
-            key = past_key.scatter(2, index, k)
-            value = past_value.scatter(2, index, v)
-            scores = torch.matmul(q, key.transpose(2, 3)) / math.sqrt(self.head_dim) + bias
-            probs = scores.softmax(dim=-1)
-            out = torch.matmul(probs, value).transpose(1, 2).reshape(1, seq, self.heads * self.head_dim)
-            hidden = hidden + linear16(out.half(), self.o).float()
-            hidden = hidden + self.mlp(rms(hidden, self.post_norm, self.eps), decode)
-            return hidden, key, value
+            # Router query / key of the step's tokens, same RoPE.
+            rq = self.norm_router(linear16(x16, self.rq).float(), self.rq_norm).unsqueeze(1)
+            rk = self.norm_router(linear16(x16, self.rk).float(), self.rk_norm).unsqueeze(1)
+            rq = (rq * cos + rotate_half(rq) * sin)[:, 0]          # [B, L, d]
+            rk = rk * cos + rotate_half(rk) * sin                   # [B, 1, L, d]
 
-    def rotate_half(x):
-        half_dim = x.shape[-1] // 2
-        return torch.cat((-x[..., half_dim:], x[..., :half_dim]), dim=-1)
+            # Write the step into the cache (in place), then read the rows used.
+            key = ScatterRows.apply(past_key, kv_index, k.half())
+            value = ScatterRows.apply(past_value, kv_index, v.half())
+            router_keys = ScatterRows.apply(past_router, router_index, rk)
+            if rows is None:  # decode: every row
+                key_rows, value_rows, router_rows = key.float(), value.float(), router_keys[:, 0]
+            else:  # prefill: its row
+                key_rows = key.index_select(0, rows).float()       # [1, H, C, D]
+                value_rows = value.index_select(0, rows).float()
+                router_rows = router_keys.index_select(0, rows)[:, 0]  # [1, C, d]
+
+            # Block summaries over the block region [0, R), R = C - ring.
+            capacity = key_rows.shape[2]
+            region = router_rows[:, : capacity - RING]
+            nblk = region.shape[1] // BLOCK
+            blocks = region.reshape(batch, nblk, BLOCK, self.index_dim)
+            inv = 1.0 / math.sqrt(self.index_dim)
+            aw = ((blocks * self.head_cls).sum(-1) * inv).clamp(-ACT_CLAMP, ACT_CLAMP)
+            w = aw.softmax(dim=-1)
+            k_bar = (w.unsqueeze(-1) * blocks).sum(2)               # [B, nblk, d]
+            z = (torch.matmul(rq, k_bar.transpose(1, 2)) * inv).clamp(-ACT_CLAMP, ACT_CLAMP)  # [B, L, nblk]
+            x = torch.where(remote_mask, z * self.idx_scale, torch.full_like(z, ENTMAX_NEG))
+            xv, xi = torch.topk(x, TOP_M, dim=-1)
+            prior = entmax15_sorted(xv)[..., :TOP_K]
+            xi = xi[..., :TOP_K]
+            valid = remote_mask.gather(-1, xi)
+            logp = torch.log(prior.clamp(min=self.floor))
+            count = valid.to(torch.float32).sum(-1, keepdim=True).clamp(min=1.0)
+            mu = torch.where(valid, logp, torch.zeros_like(logp)).sum(-1, keepdim=True) / count
+            bias = torch.where(valid, (logp - mu) / self.sigma, torch.full_like(logp, MASK_NEG))
+            block_bias = torch.full_like(z, MASK_NEG).scatter(-1, xi, bias)     # [B, L, nblk]
+            slot_bias = block_bias.unsqueeze(-1).expand(batch, seq, nblk, BLOCK).reshape(batch, seq, nblk * BLOCK)
+            slot_bias = torch.cat([slot_bias, torch.full_like(slot_bias[..., :RING], MASK_NEG)], dim=-1)
+            mask = torch.where(local_mask, torch.zeros_like(slot_bias), slot_bias).unsqueeze(1)  # [B, 1, L, C]
+
+            scores = torch.matmul(q, key_rows.transpose(2, 3)) / math.sqrt(self.head_dim) + mask
+            probs = scores.softmax(dim=-1)
+            out = torch.matmul(probs, value_rows).transpose(1, 2).reshape(batch, seq, self.heads * self.head_dim)
+            hidden = hidden + linear16(out.half(), self.o).float()
+            hidden = hidden + self.mlp(rms(hidden, self.post_norm, self.eps))
+            return hidden, key, value, router_keys
 
     class Core(nn.Module):
         """Weights and layers shared by the prefill and decode graphs."""
 
         def __init__(self):
             super().__init__()
-            rotary = inner.layers[0].self_attn.rotary_emb
-            self.register_buffer("inv_freq", rotary.inv_freq.detach().float().clone())
-            self.rope_scaling = float(getattr(rotary, "attention_scaling", 1.0))
+            rope = inner.layers[0].self_attn.rotary_emb_2d_main
+            self.register_buffer("inv_tok", rope.inv_tok.detach().float().clone())
+            self.register_buffer("inv_page", rope.inv_page.detach().float().clone())
+            self.page_mod = int(rope.page_mod)
             self.embed = half(inner.embed_tokens.weight)
-            self.layers = nn.ModuleList([Layer(layer) for layer in inner.layers])
+            self.layers = nn.ModuleList([Layer(layer, i) for i, layer in enumerate(inner.layers)])
             self.norm = full(inner.norm.weight)
             self.eps = inner.norm.variance_epsilon
             self.lm_head = half_t(model.lm_head.weight)
             self.heads = config.num_attention_heads
-            self.head_dim = self.layers[0].head_dim
 
-        def run(self, hidden, position_ids, write_index, attention_bias, past, decode):
-            seq = 1 if decode else hidden.shape[1]
-            freqs = position_ids.unsqueeze(-1).float() * self.inv_freq
-            angles = torch.cat((freqs, freqs), dim=-1).unsqueeze(1)
-            cos = angles.cos() * self.rope_scaling
-            sin = angles.sin() * self.rope_scaling
-            index = write_index.view(1, 1, seq, 1).expand(1, self.heads, seq, self.head_dim)
+        def run(self, hidden, rope_tok, rope_page, kv_index, router_index, rows, local_mask, remote_mask, past):
+            page = torch.remainder(rope_page, self.page_mod).float()
+            ang = torch.cat((rope_tok.float().unsqueeze(-1) * self.inv_tok,
+                             page.unsqueeze(-1) * self.inv_page), dim=-1)
+            emb = torch.cat((ang, ang), dim=-1).unsqueeze(1)        # [B, 1, L, 128]
+            cos, sin = emb.cos(), emb.sin()
             presents = []
             for i, layer in enumerate(self.layers):
-                hidden, key, value = layer(hidden, cos, sin, index, attention_bias, past[2 * i], past[2 * i + 1], decode)
-                presents += [key, value]
+                hidden, key, value, router = layer(hidden, cos, sin, kv_index, router_index, rows, local_mask,
+                                                   remote_mask, past[3 * i], past[3 * i + 1], past[3 * i + 2])
+                presents += [key, value, router]
             last = rms(hidden[:, -1, :], self.norm, self.eps)
             logits = linear16(last.half(), self.lm_head).float()
-            return (logits, *presents)
+            top_values, top_ids = torch.topk(logits, OUT_TOP, dim=-1)
+            return (top_values, top_ids, *presents)
 
     class Prefill(nn.Module):
+        """``L`` prompt tokens of cache row ``row``; image embeddings spliced in."""
+
         def __init__(self, core):
             super().__init__()
             self.core = core
 
-        def forward(self, input_ids, images_seq_mask, image_features, position_ids, write_index, attention_bias, *past):
+        def forward(self, input_ids, images_seq_mask, image_features, rope_tok, rope_page, write_index, row,
+                    local_mask, remote_mask, *past):
             text = F.embedding(input_ids, self.core.embed).float()
             slot = (torch.cumsum(images_seq_mask.to(torch.int64), dim=-1) - 1).clamp(min=0)
             image = image_features.index_select(0, slot[0]).unsqueeze(0)
             hidden = torch.where(images_seq_mask.unsqueeze(-1), image, text)
-            return self.core.run(hidden, position_ids, write_index, attention_bias, past, decode=False)
+            seq = input_ids.shape[1]
+            heads = self.core.heads
+            # (row, head, slot) for every head and token: [H, L, 3]; router [1, L, 3].
+            r = row.view(1, 1).expand(heads, seq)
+            h = torch.arange(heads, dtype=torch.int64).view(heads, 1).expand(heads, seq)
+            s = write_index.view(1, seq).expand(heads, seq)
+            kv_index = torch.stack([r, h, s], dim=-1)
+            router_index = torch.stack([r[:1], torch.zeros_like(s[:1]), s[:1]], dim=-1)
+            return self.core.run(hidden, rope_tok, rope_page, kv_index.unsqueeze(0), router_index.unsqueeze(0),
+                                 row.view(1), local_mask, remote_mask, past)
 
     class Decode(nn.Module):
+        """One token of each of the ``B`` cache rows."""
+
         def __init__(self, core):
             super().__init__()
             self.core = core
 
-        def forward(self, input_ids, position_ids, write_index, attention_bias, *past):
+        def forward(self, input_ids, rope_tok, rope_page, write_index, local_mask, remote_mask, *past):
             hidden = F.embedding(input_ids, self.core.embed).float()
-            return self.core.run(hidden, position_ids, write_index, attention_bias, past, decode=True)
+            batch = input_ids.shape[0]
+            heads = self.core.heads
+            b = torch.arange(batch, dtype=torch.int64).view(batch, 1).expand(batch, heads)
+            h = torch.arange(heads, dtype=torch.int64).view(1, heads).expand(batch, heads)
+            s = write_index.view(batch, 1).expand(batch, heads)
+            kv_index = torch.stack([b, h, s], dim=-1).unsqueeze(2)           # [B, H, 1, 3]
+            router_index = torch.stack([b[:, :1], torch.zeros_like(s[:, :1]), s[:, :1]], dim=-1).unsqueeze(2)
+            return self.core.run(hidden, rope_tok, rope_page, kv_index, router_index, None, local_mask,
+                                 remote_mask, past)
 
     vision = Vision().eval()
     if vision_fp16:
@@ -486,14 +813,8 @@ def export_graph(module, args, path: Path, input_names, output_names, dynamic_ax
     data = path.name + ".data"
     for stale in (path, path.with_name(data)):
         stale.unlink(missing_ok=True)
-    onnx.save_model(
-        model,
-        str(path),
-        save_as_external_data=True,
-        all_tensors_to_one_file=True,
-        location=data,
-        size_threshold=1024,
-    )
+    onnx.save_model(model, str(path), save_as_external_data=True, all_tensors_to_one_file=True,
+                    location=data, size_threshold=1024)
     return path
 
 
@@ -532,8 +853,8 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
     Returns the ranges of the tensors used by all graphs, for the runtime to
     upload once and share between the sessions.
     """
-    import numpy as np
     from onnx import TensorProto, numpy_helper
+    import onnx
 
     blobs: dict[str, tuple[bytes, Any]] = {}
     users: dict[str, set[str]] = {}
@@ -574,8 +895,6 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
                 entry.value = value
         target = out / graph_name
         target.unlink(missing_ok=True)
-        import onnx
-
         onnx.save_model(model, str(target))
 
     shared = []
@@ -610,12 +929,22 @@ def drop_moe_bias_placeholders(model) -> None:
                 if slot < len(node.input) and node.input[slot] in empties:
                     node.input[slot] = ""
     used = {name for node in graph.node for name in node.input}
-    keep = [node for node in graph.node if not (node.op_type == "Constant" and node.output[0] in empties and node.output[0] not in used)]
+    keep = [node for node in graph.node
+            if not (node.op_type == "Constant" and node.output[0] in empties and node.output[0] not in used)]
     del graph.node[:]
     graph.node.extend(keep)
     keep_inits = [init for init in graph.initializer if not (init.name in empty_inits and init.name not in used)]
     del graph.initializer[:]
     graph.initializer.extend(keep_inits)
+
+
+def cache_names(layers: int):
+    past, present = [], []
+    for layer in range(layers):
+        for kind in ("key", "value", "router"):
+            past.append(f"past.{layer}.{kind}")
+            present.append(f"present.{layer}.{kind}")
+    return past, present
 
 
 def cmd_export(args: argparse.Namespace) -> int:
@@ -650,73 +979,91 @@ def cmd_export(args: argparse.Namespace) -> int:
         )
 
     if "llm" in args.graphs:
-        capacity = 8
-        past_names, present_names, past = [], [], []
-        for layer in range(layers):
-            for kind in ("key", "value"):
-                past_names.append(f"past_key_values.{layer}.{kind}")
-                present_names.append(f"present.{layer}.{kind}")
-                past.append(torch.zeros(1, heads, capacity, head_dim))
-        cache_axes = {name: {2: "capacity"} for name in past_names + present_names}
+        batch, capacity = 2, MIN_BLOCKS * BLOCK + RING
+        nblk = (capacity - RING) // BLOCK
+        past_names, present_names = cache_names(layers)
+        past = []
+        for _ in range(layers):
+            past += [torch.zeros(batch, heads, capacity, head_dim, dtype=torch.float16),
+                     torch.zeros(batch, heads, capacity, head_dim, dtype=torch.float16),
+                     torch.zeros(batch, 1, capacity, 128, dtype=torch.float32)]
+        cache_axes = {name: {0: "batch", 2: "capacity"} for name in past_names + present_names}
+        out_axes = {"top_values": {0: "rows"}, "top_ids": {0: "rows"}}
 
         print("exporting prefill graph", flush=True)
         seq = 4
         prefill_model = trace_graph(
             prefill,
             (
-                torch.tensor([[BOS_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 16]], dtype=torch.int64),
-                torch.tensor([[False, True, True, False]]),
+                torch.tensor([[BOS_TOKEN_ID, PAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID]], dtype=torch.int64),
+                torch.tensor([[False, False, True, True]]),
                 torch.zeros(2, config.hidden_size),
                 torch.arange(seq, dtype=torch.int64).unsqueeze(0),
+                torch.tensor([[0, 1, 1, 1]], dtype=torch.int64),
                 torch.arange(seq, dtype=torch.int64),
-                torch.zeros(1, 1, seq, capacity),
+                torch.tensor(1, dtype=torch.int64),
+                torch.ones(1, seq, capacity, dtype=torch.bool),
+                torch.zeros(1, seq, nblk, dtype=torch.bool),
                 *past,
             ),
             out / PREFILL_GRAPH,
-            ["input_ids", "images_seq_mask", "image_features", "position_ids", "write_index", "attention_bias", *past_names],
-            ["logits", *present_names],
+            ["input_ids", "images_seq_mask", "image_features", "rope_tok", "rope_page", "write_index", "row",
+             "local_mask", "remote_mask", *past_names],
+            ["top_values", "top_ids", *present_names],
             {
                 "input_ids": {1: "sequence"},
                 "images_seq_mask": {1: "sequence"},
                 "image_features": {0: "image_tokens"},
-                "position_ids": {1: "sequence"},
+                "rope_tok": {1: "sequence"},
+                "rope_page": {1: "sequence"},
                 "write_index": {0: "sequence"},
-                "attention_bias": {2: "sequence", 3: "capacity"},
+                "local_mask": {1: "sequence", 2: "capacity"},
+                "remote_mask": {1: "sequence", 2: "blocks"},
                 **cache_axes,
+                **out_axes,
             },
         )
         print("exporting decode graph", flush=True)
         decode_model = trace_graph(
             decode,
             (
-                torch.tensor([[16]], dtype=torch.int64),
-                torch.tensor([[seq]], dtype=torch.int64),
-                torch.tensor([seq], dtype=torch.int64),
-                torch.zeros(1, 1, 1, capacity),
+                torch.tensor([[16], [17]], dtype=torch.int64),
+                torch.tensor([[seq], [seq]], dtype=torch.int64),
+                torch.tensor([[1], [1]], dtype=torch.int64),
+                torch.tensor([seq, seq], dtype=torch.int64),
+                torch.ones(batch, 1, capacity, dtype=torch.bool),
+                torch.zeros(batch, 1, nblk, dtype=torch.bool),
                 *past,
             ),
             out / DECODE_GRAPH,
-            ["input_ids", "position_ids", "write_index", "attention_bias", *past_names],
-            ["logits", *present_names],
-            {"attention_bias": {3: "capacity"}, **cache_axes},
+            ["input_ids", "rope_tok", "rope_page", "write_index", "local_mask", "remote_mask", *past_names],
+            ["top_values", "top_ids", *present_names],
+            {
+                "input_ids": {0: "batch"},
+                "rope_tok": {0: "batch"},
+                "rope_page": {0: "batch"},
+                "write_index": {0: "batch"},
+                "local_mask": {0: "batch", 2: "capacity"},
+                "remote_mask": {0: "batch", 2: "blocks"},
+                **cache_axes,
+                **out_axes,
+            },
         )
         print("writing shared weights", flush=True)
         shared = save_with_shared_weights({PREFILL_GRAPH: prefill_model, DECODE_GRAPH: decode_model}, out, LLM_DATA)
-        for stale in ("unlimited_ocr_llm.onnx", "unlimited_ocr_llm.onnx.data"):
-            (out / stale).unlink(missing_ok=True)
 
     previous = out / "manifest.json"
     if previous.is_file():
         old = json.loads(previous.read_text(encoding="utf-8"))
-        if shared is None:
-            # Only the vision graph was re-exported: keep the LLM's weight table.
-            shared = old.get("device_shared_initializers", {}).get("tensors")
-        if "vision" not in args.graphs:
-            args.vision_precision = old.get("precision", {}).get("vision", args.vision_precision)
-        if "llm" not in args.graphs:
-            args.expert_precision = old.get("precision", {}).get("routed_experts")
+        if old.get("schema") == MANIFEST_SCHEMA:
+            if shared is None:
+                shared = old.get("device_shared_initializers", {}).get("tensors")
+            if "vision" not in args.graphs:
+                args.vision_precision = old.get("precision", {}).get("vision", args.vision_precision)
+            if "llm" not in args.graphs:
+                args.expert_precision = old.get("precision", {}).get("routed_experts")
     elif "llm" not in args.graphs:
-        args.expert_precision = None  # no LLM graphs in this directory
+        args.expert_precision = None
     for name in TOKENIZER_FILES:
         shutil.copy2(source / name, out / name)
     write_manifest(out, config, args, head_dim, shared, time.time() - started)
@@ -733,6 +1080,7 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
         "adapter": ADAPTER,
         "precision": {
             "llm": "fp16-weights-fp32-activations",
+            "kv_cache": "fp16",
             "routed_experts": getattr(args, "expert_precision", "fp16"),
             "vision": args.vision_precision,
         },
@@ -741,17 +1089,25 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
             "image_size": IMAGE_SIZE,
             "image_tokens_per_page": IMAGE_TOKENS,
             "image_token_id": IMAGE_TOKEN_ID,
+            "page_token_id": PAGE_TOKEN_ID,
             "bos_token_id": BOS_TOKEN_ID,
             "eos_token_id": EOS_TOKEN_ID,
-            "prompt": PROMPT,
+            "instruction": INSTRUCTION,
             "num_hidden_layers": config.num_hidden_layers,
             "num_key_value_heads": config.num_key_value_heads,
             "head_dim": head_dim,
+            "router_dim": 128,
             "hidden_size": config.hidden_size,
             "vocab_size": config.vocab_size,
-            "sliding_window": int(getattr(config, "sliding_window_size", None) or config.sliding_window),
+            "block_size": BLOCK,
+            "local_window": LOCAL_WINDOW,
+            "ring": RING,
+            "min_blocks": MIN_BLOCKS,
+            "top_logits": OUT_TOP,
             "no_repeat_ngram_size": NO_REPEAT_NGRAM_SIZE,
-            "ngram_window": NGRAM_WINDOW,
+            "ngram_window_page": NGRAM_WINDOW_PAGE,
+            "ngram_window_document": NGRAM_WINDOW_DOCUMENT,
+            "max_page_tokens": MAX_PAGE_TOKENS,
         },
         "device_shared_initializers": {
             "graphs": [PREFILL_GRAPH, DECODE_GRAPH],
@@ -761,7 +1117,8 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
         "files": {name: {"bytes": (out / name).stat().st_size, "sha256": sha256(out / name)} for name in files},
         "provenance": {
             "script": "scripts/local/unlimited_ocr_export.py",
-            "source": "baidu/Unlimited-OCR",
+            "source": SOURCE_REPO,
+            "revision": SOURCE_REVISION,
             "python": platform.python_version(),
             "torch": torch.__version__,
             "transformers": transformers.__version__,
@@ -781,224 +1138,257 @@ def sha256(path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Parity
+# Python runtime (the Rust adapter's contract) and parity
 # ---------------------------------------------------------------------------
 
 
-def banned_ngrams(history: list[int], size: int, window: int) -> set[int]:
-    """Upstream ``SlidingWindowNoRepeatNgramProcessor`` (no whitelist)."""
-    if len(history) < size:
-        return set()
-    start = max(0, len(history) - window)
-    end = len(history) - size + 1
-    prefix = tuple(history[-(size - 1):]) if size > 1 else tuple()
-    return {history[i + size - 1] for i in range(start, end) if tuple(history[i:i + size - 1]) == prefix}
-
-
-def pick(logits, history: list[int]) -> int:
+def preprocess(image_path: Path):
+    """Base mode: pad to 1024 with the mean colour, normalize to [-1, 1]."""
     import numpy as np
+    from PIL import Image, ImageOps
 
-    scores = np.array(logits, dtype=np.float32, copy=True)
-    for token in banned_ngrams(history, NO_REPEAT_NGRAM_SIZE, NGRAM_WINDOW):
-        scores[token] = -np.inf
-    return int(scores.argmax())
+    image = Image.open(image_path).convert("RGB")
+    padded = ImageOps.pad(image, (IMAGE_SIZE, IMAGE_SIZE), color=(127, 127, 127))
+    array = np.asarray(padded, dtype=np.float32) / 255.0
+    array = (array - 0.5) / 0.5
+    return array.transpose(2, 0, 1).copy()[None]
 
 
 class OnnxPackage:
-    """Python mirror of the Rust runtime contract (used for parity only)."""
+    """Runs a package the way the Rust runtime does (parity and debugging)."""
 
-    def __init__(self, package: Path, provider: str, tf32: bool = True, vision_graph: Path | None = None):
+    def __init__(self, package: Path, provider: str = "cuda"):
         import onnxruntime as ort
 
+        self.package = package
         manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("schema") != MANIFEST_SCHEMA:
+            raise RuntimeError(f"{package} is not a {MANIFEST_SCHEMA} package")
         self.runtime = manifest["runtime"]
-        cuda = ("CUDAExecutionProvider", {"use_tf32": "1" if tf32 else "0"})
-        providers = [cuda, "CPUExecutionProvider"] if provider == "cuda" else ["CPUExecutionProvider"]
+        self.graphs = manifest["graphs"]
+        self.providers = (["CUDAExecutionProvider", "CPUExecutionProvider"] if provider == "cuda"
+                          else ["CPUExecutionProvider"])
         self.device = "cuda" if provider == "cuda" else "cpu"
-        # Sessions are opened one at a time and released after use: Python
-        # cannot share the LLM weights between the prefill and decode sessions
-        # as the Rust runtime does, and two copies need ~12 GB of VRAM.
-        self.paths = {
-            "vision": vision_graph or package / manifest["graphs"]["vision"],
-            "prefill": package / manifest["graphs"]["prefill"],
-            "decode": package / manifest["graphs"]["decode"],
-        }
-        self.providers = providers
+        options = ort.SessionOptions()
+        options.log_severity_level = 3
+        ort.set_default_logger_severity(3)
+        self.options = options
+        self.sessions: dict[str, Any] = {}
 
     def session(self, name: str):
         import onnxruntime as ort
 
-        options = ort.SessionOptions()
-        options.log_severity_level = 3
-        session = ort.InferenceSession(str(self.paths[name]), options, providers=self.providers)
-        print(f"{name} provider:", session.get_providers()[0], flush=True)
-        return session
+        if name not in self.sessions:
+            self.sessions[name] = ort.InferenceSession(str(self.package / self.graphs[name]), self.options,
+                                                       providers=self.providers)
+            print(f"{name} provider:", self.sessions[name].get_providers()[0], flush=True)
+        return self.sessions[name]
 
     def image_features(self, pixel_values):
-        vision = self.session("vision")
-        features = vision.run(None, {"pixel_values": pixel_values})[0]
-        del vision
-        return features
+        import numpy as np
 
-    def generate(self, ids: list[int], mask: list[bool], features, max_new: int, on_step=None):
+        vision = self.session("vision")
+        rows = [vision.run(None, {"pixel_values": pixel_values[i:i + 1]})[0] for i in range(pixel_values.shape[0])]
+        return np.concatenate(rows, axis=0)
+
+    def generate(self, docs: list[tuple[list[int], list[bool], Any, int]], max_batch: int = 8,
+                 prefill_chunk: int = 1024, max_page_tokens: int = MAX_PAGE_TOKENS, max_new_tokens=None):
+        """Decodes documents (ids, image mask, features [N*273, 1280], pages)
+        with up to ``max_batch`` cache rows, refilled as sequences finish.
+        Returns the generated ids of each document."""
         import numpy as np
         import onnxruntime as ort
 
         layers = self.runtime["num_hidden_layers"]
         heads = self.runtime["num_key_value_heads"]
         head_dim = self.runtime["head_dim"]
-        window = self.runtime["sliding_window"]
-        prompt = len(ids)
-        capacity = prompt + min(window, max_new)
-        caches = [
-            ort.OrtValue.ortvalue_from_numpy(np.zeros((1, heads, capacity, head_dim), np.float32), self.device, 0)
-            for _ in range(2 * layers)
-        ]
-        current = {"name": None, "session": None}
+        seqs = [Sequence(ids, pages, max_page_tokens, max_new_tokens) for ids, _, _, pages in docs]
+        region = max(MIN_BLOCKS * BLOCK, max(s.block_region for s in seqs))
+        capacity = region + RING
+        rows = min(max_batch, len(seqs))
+        caches = []
+        for _ in range(layers):
+            for shape, dtype in (((rows, heads, capacity, head_dim), np.float16),
+                                 ((rows, heads, capacity, head_dim), np.float16),
+                                 ((rows, 1, capacity, 128), np.float32)):
+                caches.append(ort.OrtValue.ortvalue_from_numpy(np.zeros(shape, dtype), self.device, 0))
+        past_names, present_names = cache_names(layers)
+        prefill = self.session("prefill")
+        decode = self.session("decode")
 
-        def step(tokens, image_mask, image_rows, positions, slots, bias):
-            name = "prefill" if image_rows is not None else "decode"
-            if current["name"] != name:
-                current["session"] = None  # release the previous graph first
-                current["session"] = self.session(name)
-                current["name"] = name
-            session = current["session"]
+        def run(session, feeds):
             binding = session.io_binding()
-            binding.bind_cpu_input("input_ids", np.array([tokens], np.int64))
-            if image_rows is not None:
-                binding.bind_cpu_input("images_seq_mask", np.array([image_mask], bool))
-                binding.bind_cpu_input("image_features", image_rows)
-            binding.bind_cpu_input("position_ids", np.array([positions], np.int64))
-            binding.bind_cpu_input("write_index", np.array(slots, np.int64))
-            binding.bind_cpu_input("attention_bias", bias)
-            binding.bind_output("logits", "cpu")
-            for layer in range(layers):
-                for j, kind in enumerate(("key", "value")):
-                    cache = caches[2 * layer + j]
-                    binding.bind_ortvalue_input(f"past_key_values.{layer}.{kind}", cache)
-                    binding.bind_ortvalue_output(f"present.{layer}.{kind}", cache)
+            for name, value in feeds.items():
+                binding.bind_cpu_input(name, value)
+            binding.bind_output("top_values", "cpu")
+            binding.bind_output("top_ids", "cpu")
+            for past, present, cache in zip(past_names, present_names, caches):
+                binding.bind_ortvalue_input(past, cache)
+                binding.bind_ortvalue_output(present, cache)
             session.run_with_iobinding(binding)
-            return binding.copy_outputs_to_cpu()[0][0]
+            out = binding.copy_outputs_to_cpu()
+            return out[0], out[1]
 
-        causal = np.full((1, 1, prompt, capacity), -np.inf, np.float32)
-        for row in range(prompt):
-            causal[0, 0, row, : row + 1] = 0.0
-        flat = features.reshape(-1, features.shape[-1]).astype(np.float32)
-        logits = step(ids, mask, flat, list(range(prompt)), list(range(prompt)), causal)
-        history = list(ids)
-        generated: list[int] = []
-        all_logits = [logits]
-        for t in range(max_new):
-            token = pick(logits, history)
-            if on_step:
-                on_step(t, token)
-            if token == EOS_TOKEN_ID:
+        def start(row: int, index: int):
+            seq = seqs[index]
+            ids, mask, features, _ = docs[index]
+            flat = features.reshape(-1, features.shape[-1]).astype(np.float32)
+            image_cursor = 0
+            for c0 in range(0, seq.prompt, prefill_chunk):
+                c1 = min(seq.prompt, c0 + prefill_chunk)
+                chunk_mask = np.array([mask[c0:c1]], bool)
+                n_img = int(chunk_mask.sum())
+                rows_img = flat[image_cursor:image_cursor + n_img] if n_img else np.zeros((1, flat.shape[1]), np.float32)
+                image_cursor += n_img
+                local, remote = seq.prefill_masks(c0, c1, capacity, region)
+                values, top = run(prefill, {
+                    "input_ids": np.array([ids[c0:c1]], np.int64),
+                    "images_seq_mask": chunk_mask,
+                    "image_features": rows_img,
+                    "rope_tok": np.array([seq.rope_tok[c0:c1]], np.int64),
+                    "rope_page": np.array([seq.rope_page[c0:c1]], np.int64),
+                    "write_index": np.arange(c0, c1, dtype=np.int64),
+                    "row": np.array(row, np.int64),
+                    "local_mask": local[None],
+                    "remote_mask": remote[None],
+                })
+            seq.push(seq.pick(values[0], top[0]))
+
+        active: list[int | None] = [None] * rows
+        pending = list(range(len(seqs)))
+        nblk = region // BLOCK
+        while pending or any(a is not None for a in active):
+            for r in range(rows):
+                while active[r] is None and pending:
+                    index = pending.pop(0)
+                    start(r, index)
+                    if not seqs[index].done:
+                        active[r] = index
+            if not any(a is not None for a in active):
                 break
-            generated.append(token)
-            history.append(token)
-            if t + 1 == max_new:
-                break
-            slot = prompt + (t % window)
-            bias = np.full((1, 1, 1, capacity), -np.inf, np.float32)
-            bias[..., : prompt + min(t + 1, window)] = 0.0
-            logits = step([token], None, None, [prompt + t], [slot], bias)
-            all_logits.append(logits)
-        return generated, all_logits
+            tokens = np.zeros((rows, 1), np.int64)
+            tok = np.zeros((rows, 1), np.int64)
+            page = np.zeros((rows, 1), np.int64)
+            slots = np.full(rows, capacity - 1, np.int64)
+            local = np.zeros((rows, 1, capacity), bool)
+            remote = np.zeros((rows, 1, nblk), bool)
+            for r, index in enumerate(active):
+                if index is None:
+                    local[r, 0, capacity - 1] = True
+                    continue
+                t, rt, rp, slot, lm, rm = seqs[index].decode_inputs(capacity, region)
+                tokens[r, 0], tok[r, 0], page[r, 0], slots[r] = t, rt, rp, slot
+                local[r, 0], remote[r, 0] = lm, rm
+            values, top = run(decode, {"input_ids": tokens, "rope_tok": tok, "rope_page": page,
+                                       "write_index": slots, "local_mask": local, "remote_mask": remote})
+            for r, index in enumerate(active):
+                if index is None:
+                    continue
+                seq = seqs[index]
+                seq.push(seq.pick(values[r], top[r]))
+                if seq.done:
+                    active[r] = None
+        return [s.generated for s in seqs]
 
 
-def upstream_generate(model, ids, mask, pixel_values, max_new: int, window: int):
+def cmd_run(args: argparse.Namespace) -> int:
+    """Runs the package on documents (``--doc a.png,b.png`` per document)."""
+    import numpy as np
+    import transformers
+
+    package = Path(args.package).resolve()
+    tokenizer = transformers.AutoTokenizer.from_pretrained(str(package))
+    pkg = OnnxPackage(package, args.provider)
+    docs = []
+    for doc in args.doc:
+        paths = [Path(p) for p in doc.split(",")]
+        pixels = np.concatenate([preprocess(p) for p in paths], axis=0)
+        features = pkg.image_features(pixels)
+        ids, mask = prompt_ids(tokenizer, len(paths))
+        docs.append((ids, mask, features, len(paths)))
+    t0 = time.time()
+    outs = pkg.generate(docs, max_batch=args.max_batch)
+    dt = time.time() - t0
+    total = sum(len(o) for o in outs)
+    print(f"{len(docs)} documents, {total} tokens in {dt:.1f}s ({total / dt:.1f} tokens/s)", flush=True)
+    result = {}
+    for doc, out in zip(args.doc, outs):
+        print(f"== {doc}: {len(out)} tokens\n{tokenizer.decode(out)[:600]}", flush=True)
+        result[doc] = out
+    if args.json:
+        Path(args.json).write_text(json.dumps(result))
+    return 0
+
+
+def cmd_reference(args: argparse.Namespace) -> int:
+    """Upstream ``infer`` (bf16 on CUDA, as upstream's README) on documents;
+    writes the JSON ``parity`` reads: name -> token ids, prompt and pages."""
     torch, _, _ = _lazy_imports()
-    transformers = importlib.import_module("transformers")
-    inner = model.model
-    pixel_values = pixel_values.to(model.dtype)
-    base = type(inner).__mro__[1]  # DeepseekV2Model: skips the CUDA-only image branch
-    with torch.no_grad():
-        sam = inner.sam_model(pixel_values)
-        clip = inner.vision_model(pixel_values, sam)
-        features = inner.projector(torch.cat((clip[:, 1:], sam.flatten(2).permute(0, 2, 1)), dim=-1))
-        dim = features.shape[-1]
-        grid = features.view(GRID, GRID, dim)
-        grid = torch.cat([grid, inner.image_newline[None, None, :].expand(GRID, 1, dim)], dim=1).view(-1, dim)
-        features = torch.cat([grid, inner.view_seperator[None, :]], dim=0)
-
-        embeds = inner.embed_tokens(torch.tensor([ids]))
-        embeds[0][torch.tensor(mask)] = features
-        model.config._ring_window = window
-        model.config.sliding_window = None
-        cache = transformers.DynamicCache()
-        out = base.forward(inner, inputs_embeds=embeds, past_key_values=cache, use_cache=True,
-                           position_ids=torch.arange(len(ids)).unsqueeze(0))
-        logits = model.lm_head(out.last_hidden_state[:, -1, :])[0].float()
-        history = list(ids)
-        generated: list[int] = []
-        all_logits = [logits.numpy()]
-        for t in range(max_new):
-            token = pick(logits.numpy(), history)
-            if token == EOS_TOKEN_ID:
-                break
-            generated.append(token)
-            history.append(token)
-            if t + 1 == max_new:
-                break
-            out = base.forward(inner, input_ids=torch.tensor([[token]]), past_key_values=cache, use_cache=True,
-                               position_ids=torch.tensor([[len(ids) + t]]))
-            logits = model.lm_head(out.last_hidden_state[:, -1, :])[0].float()
-            all_logits.append(logits.numpy())
-    return features.float().numpy(), generated, all_logits
+    model, tokenizer = load_upstream(Path(args.source).resolve(), dtype=args.dtype, device="cuda")
+    results = {}
+    for index, doc in enumerate(args.doc):
+        pages = [str(Path(p).resolve()) for p in doc.split(",")]
+        name = f"doc{index}"
+        started = time.time()
+        res = model.infer(tokenizer, image_file=pages, crop_mode=False, eval_mode=True,
+                          no_repeat_ngram_size=NO_REPEAT_NGRAM_SIZE,
+                          ngram_window=NGRAM_WINDOW_DOCUMENT if len(pages) > 1 else NGRAM_WINDOW_PAGE,
+                          max_new_tokens=MAX_PAGE_TOKENS * len(pages), return_dict=True)
+        torch.cuda.synchronize()
+        print(f"{name}: {len(res['token_ids'])} tokens in {time.time() - started:.1f}s, "
+              f"finish={res['finish_reason']}", flush=True)
+        results[name] = {"token_ids": res["token_ids"], "prompt_token_ids": res["prompt_token_ids"],
+                         "text": res["text"], "case": {"pages": pages}}
+    Path(args.out).write_text(json.dumps(results, ensure_ascii=False))
+    return 0
 
 
 def cmd_parity(args: argparse.Namespace) -> int:
+    """Compares the package's tokens with saved upstream ``infer`` tokens
+    (``--reference`` JSON: name -> {"token_ids", "case": {"pages": [...]}})."""
     import numpy as np
+    import transformers
 
-    source = Path(args.source).resolve()
     package = Path(args.package).resolve()
-    pixel_values = preprocess(Path(args.image))
-    onnx_pkg = OnnxPackage(package, args.provider, tf32=not args.no_tf32,
-                           vision_graph=Path(args.vision_graph).resolve() if args.vision_graph else None)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(str(package))
+    reference = json.loads(Path(args.reference).read_text())
+    pkg = OnnxPackage(package, args.provider)
+    names = args.cases or list(reference)
+    docs = []
+    for name in names:
+        paths = [Path(p) for p in reference[name]["case"]["pages"]]
+        pixels = np.concatenate([preprocess(p) for p in paths], axis=0)
+        ids, mask = prompt_ids(tokenizer, len(paths))
+        if ids != reference[name]["prompt_token_ids"]:
+            raise RuntimeError(f"{name}: prompt differs from upstream's")
+        docs.append((ids, mask, pkg.image_features(pixels), len(paths)))
     t0 = time.time()
-    features = onnx_pkg.image_features(pixel_values.numpy())
-    t_vision = time.time() - t0
+    outs = pkg.generate(docs, max_batch=args.max_batch)
+    print(f"generated in {time.time() - t0:.1f}s", flush=True)
+    import difflib
+    import re
 
-    model, tokenizer = load_upstream(source)
-    if args.reference_dtype == "bf16":
-        torch, _, _ = _lazy_imports()
-        model = model.to(torch.bfloat16)
-    ids, mask = prompt_ids(tokenizer)
-    t0 = time.time()
-    generated, logits = onnx_pkg.generate(ids, mask, features, args.max_new_tokens)
-    t_llm = time.time() - t0
-    print(f"onnx: vision {t_vision:.2f}s, generate {len(generated)} tokens in {t_llm:.2f}s", flush=True)
-    print("onnx text:", tokenizer.decode(generated)[:600], flush=True)
-
-    window = onnx_pkg.runtime["sliding_window"]
-    ref_features, ref_generated, ref_logits = upstream_generate(model, ids, mask, pixel_values, args.max_new_tokens, window)
-    a, b = features[0].astype(np.float64).ravel(), ref_features.astype(np.float64).ravel()
-    cosine = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
-    print("vision max|diff|:", float(np.abs(a - b).max()), "mean|diff|:", float(np.abs(a - b).mean()),
-          "cosine:", round(cosine, 7), "ref max:", float(np.abs(b).max()))
-    print("prefill logits max|diff|:", float(np.abs(logits[0] - ref_logits[0]).max()),
-          "argmax", int(np.argmax(logits[0])), int(np.argmax(ref_logits[0])))
-    same = 0
-    for a, b in zip(generated, ref_generated):
-        if a != b:
-            break
-        same += 1
-    print(f"greedy tokens: onnx {len(generated)}, upstream {len(ref_generated)}, identical prefix {same}")
-    if same < min(len(generated), len(ref_generated)):
-        def top(values):
-            order = np.argsort(-values)[:5]
-            return [(tokenizer.decode([int(i)]), round(float(values[i]), 3)) for i in order]
-        print(f"step {same} top-5 onnx:", top(logits[same]))
-        print(f"step {same} top-5 upstream:", top(ref_logits[same]))
-    swapped, _ = onnx_pkg.generate(ids, mask, ref_features[None].astype(np.float32), args.max_new_tokens)
-    swapped_same = next((i for i, (a, b) in enumerate(zip(swapped, ref_generated)) if a != b), min(len(swapped), len(ref_generated)))
-    print(f"onnx llm on upstream vision features: identical prefix {swapped_same}")
-    steps = min(len(logits), len(ref_logits), same + 1)
-    diffs = [float(np.abs(logits[i] - ref_logits[i]).max()) for i in range(steps)]
-    if diffs:
-        print("per-step logits max|diff|: max", max(diffs), "mean", sum(diffs) / len(diffs))
-    print("upstream text:", tokenizer.decode(ref_generated)[:600])
-    return 0 if same == min(len(generated), len(ref_generated)) else 1
+    boxes = re.compile(r"\[\d+, \d+, \d+, \d+\]")
+    worst = 0
+    results = {}
+    for name, out in zip(names, outs):
+        ref = reference[name]["token_ids"]
+        results[name] = out
+        same = next((i for i, (a, b) in enumerate(zip(out, ref)) if a != b), min(len(out), len(ref)))
+        ratio = difflib.SequenceMatcher(None, out, ref, autojunk=False).ratio()
+        text, ref_text = (boxes.sub("[]", tokenizer.decode(t)) for t in (out, ref))
+        print(f"{name}: onnx {len(out)} tokens, upstream {len(ref)}, identical prefix {same}, "
+              f"sequence similarity {ratio:.4f}, text without boxes identical: {text == ref_text}", flush=True)
+        if text != ref_text:
+            for line in list(difflib.unified_diff(ref_text.splitlines(), text.splitlines(), lineterm="", n=0))[:12]:
+                print("   ", line[:160])
+        if same < min(len(out), len(ref)):
+            print("  onnx    :", repr(tokenizer.decode(out[max(0, same - 8):same + 12])))
+            print("  upstream:", repr(tokenizer.decode(ref[max(0, same - 8):same + 12])))
+        worst = max(worst, 0 if text == ref_text else 1)
+    if args.json:
+        Path(args.json).write_text(json.dumps(results))
+    return worst
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1006,24 +1396,37 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     export = sub.add_parser("export", help="export the vision and LLM graphs from the PyTorch checkpoint")
-    export.add_argument("--source", required=True, help="upstream baidu/Unlimited-OCR checkpoint directory")
+    export.add_argument("--source", required=True, help="upstream baidu/Unlimited-OCR-2 checkpoint directory")
     export.add_argument("--out", required=True, help="package directory to write")
     export.add_argument("--vision-precision", choices=("fp32", "fp16"), default="fp16",
-                        help="fp16 keeps normalization layers in fp32; OCR text matches fp32 (boxes may move by 1/1000)")
+                        help="fp16 keeps normalization layers in fp32")
     export.add_argument("--graphs", nargs="+", choices=("vision", "llm"), default=["vision", "llm"])
     export.add_argument("--expert-precision", choices=("int8", "fp16"), default="int8",
                         help="routed MoE experts: int8 halves the LLM weights (QMoE in both graphs)")
     export.set_defaults(func=cmd_export)
 
-    parity = sub.add_parser("parity", help="compare a package with the upstream PyTorch model")
-    parity.add_argument("--source", required=True)
+    run = sub.add_parser("run", help="run a package on documents")
+    run.add_argument("--package", required=True)
+    run.add_argument("--doc", action="append", required=True, help="comma-separated page images of one document")
+    run.add_argument("--max-batch", type=int, default=8)
+    run.add_argument("--provider", choices=("cuda", "cpu"), default="cuda")
+    run.add_argument("--json", help="write the generated ids here")
+    run.set_defaults(func=cmd_run)
+
+    reference = sub.add_parser("reference", help="run upstream infer on documents and save its tokens")
+    reference.add_argument("--source", required=True, help="upstream baidu/Unlimited-OCR-2 checkpoint directory")
+    reference.add_argument("--doc", action="append", required=True, help="comma-separated page images of one document")
+    reference.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
+    reference.add_argument("--out", required=True, help="JSON to write")
+    reference.set_defaults(func=cmd_reference)
+
+    parity = sub.add_parser("parity", help="compare a package with saved upstream tokens (from `reference`)")
     parity.add_argument("--package", required=True)
-    parity.add_argument("--image", required=True)
-    parity.add_argument("--max-new-tokens", type=int, default=200)
+    parity.add_argument("--reference", required=True)
+    parity.add_argument("--cases", nargs="*")
+    parity.add_argument("--max-batch", type=int, default=1)
+    parity.add_argument("--json", help="write the generated ids here")
     parity.add_argument("--provider", choices=("cuda", "cpu"), default="cuda")
-    parity.add_argument("--no-tf32", action="store_true", help="disable TF32 in the CUDA provider")
-    parity.add_argument("--vision-graph", help="vision graph to use instead of the package's")
-    parity.add_argument("--reference-dtype", choices=("fp32", "bf16"), default="fp32")
     parity.set_defaults(func=cmd_parity)
 
     args = parser.parse_args(argv)

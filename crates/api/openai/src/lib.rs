@@ -512,6 +512,7 @@ mod tests {
                 TaskKind::ChatComplete => chat_output(),
                 TaskKind::OcrRecognize => InferenceOutput::OcrText {
                     text: "ok".to_string(),
+                    documents: Vec::new(),
                 },
                 TaskKind::OcrLines => InferenceOutput::OcrLines { lines: Vec::new() },
                 TaskKind::TextModerate => InferenceOutput::TextModerations {

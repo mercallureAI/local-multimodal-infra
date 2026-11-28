@@ -11,6 +11,11 @@
 //! The cache can be bound to several sessions of the same model (a prefill
 //! and a decode graph): [`OrtSession::share_kv_binding`] binds another session
 //! to the same device memory.
+//!
+//! [`OrtSession::create_zeroed_shared_kv_layers`] takes a shape per cache
+//! tensor (each with the element type its graph input declares) and any
+//! number of host outputs, for graphs that keep more than K/V per layer (a
+//! router's keys) or return more than logits.
 
 use super::*;
 use crate::io_binding::owned_tensor;
@@ -31,11 +36,19 @@ pub struct SharedKvPair {
     pub present_output: String,
 }
 
+/// One cache tensor with its own shape: `[batch, heads, capacity, dim]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedKvLayer {
+    pub pair: SharedKvPair,
+    pub shape: [usize; 4],
+}
+
 /// The cache tensors, shared by every binding made over them.
 #[derive(Debug)]
 struct KvStore {
-    /// Owning device tensors, one per pair.
-    layers: Vec<(SharedKvPair, DynValue)>,
+    /// Owning device tensors, one per pair, with their shape and element.
+    layers: Vec<(SharedKvPair, DynValue, [usize; 4], TensorElement)>,
+    /// The first layer's shape and element (the uniform-cache accessors).
     shape: [usize; 4],
     element: TensorElement,
     device: (ProviderKind, Option<u32>),
@@ -55,7 +68,7 @@ pub struct SharedKvBinding {
     // Holds views into `store`, so it is released first.
     binding: IoBinding,
     session: Arc<SharedSessionInner>,
-    logits_output: String,
+    host_outputs: Vec<String>,
     store: Arc<KvStore>,
     /// Last: held while the fields above are released (see `Drop`).
     drop_gate: crate::gpu_gate::DropGate,
@@ -75,6 +88,17 @@ impl SharedKvBinding {
     pub fn element(&self) -> TensorElement {
         self.store.element
     }
+
+    /// Device bytes of all cache tensors.
+    pub fn bytes(&self) -> usize {
+        self.store
+            .layers
+            .iter()
+            .map(|(_, _, shape, element)| {
+                shape.iter().product::<usize>() * element_size(*element).unwrap_or(0)
+            })
+            .sum()
+    }
 }
 
 impl OrtSession {
@@ -90,7 +114,7 @@ impl OrtSession {
         shape: [usize; 4],
         logits_output: &str,
     ) -> Result<SharedKvBinding> {
-        self.shared_kv_binding(pairs, shape, logits_output, false)
+        self.shared_kv_binding(&uniform(pairs, shape)?, &[logits_output], false)
     }
 
     /// [`Self::create_shared_kv_binding`] with the cache zero-filled, for
@@ -102,37 +126,40 @@ impl OrtSession {
         shape: [usize; 4],
         logits_output: &str,
     ) -> Result<SharedKvBinding> {
-        self.shared_kv_binding(pairs, shape, logits_output, true)
+        self.shared_kv_binding(&uniform(pairs, shape)?, &[logits_output], true)
+    }
+
+    /// A zero-filled cache whose tensors each have their own shape (and the
+    /// element type of their graph input), returning every `host_outputs`
+    /// tensor on each run ([`Self::run_shared_kv_binding_outputs`]).
+    pub fn create_zeroed_shared_kv_layers(
+        &self,
+        layers: &[SharedKvLayer],
+        host_outputs: &[&str],
+    ) -> Result<SharedKvBinding> {
+        self.shared_kv_binding(layers, host_outputs, true)
     }
 
     fn shared_kv_binding(
         &self,
-        pairs: &[SharedKvPair],
-        shape: [usize; 4],
-        logits_output: &str,
+        layers: &[SharedKvLayer],
+        host_outputs: &[&str],
         zeroed: bool,
     ) -> Result<SharedKvBinding> {
-        if pairs.is_empty() {
+        if layers.is_empty() {
             return Err(InfraError::Backend(
                 "shared KV binding needs at least one cache layer".to_string(),
             ));
         }
-        if shape.contains(&0) {
+        if let Some(layer) = layers.iter().find(|layer| layer.shape.contains(&0)) {
             return Err(InfraError::Backend(format!(
-                "shared KV cache shape {shape:?} has an empty dimension"
+                "shared KV cache shape {:?} has an empty dimension",
+                layer.shape
             )));
         }
         let metadata = self.metadata();
-        let element = shared_kv_element(metadata, pairs, shape)?;
-        if !metadata
-            .outputs
-            .iter()
-            .any(|output| output.name == logits_output)
-        {
-            return Err(InfraError::Backend(format!(
-                "shared KV binding logits output `{logits_output}` is not a graph output"
-            )));
-        }
+        let elements = shared_kv_elements(metadata, layers)?;
+        check_host_outputs(metadata, host_outputs)?;
 
         let device_memory = match (self.provider, self.device_id) {
             (ProviderKind::Cuda, Some(device_id)) if !self.whole_session_cpu_fallback_used() => {
@@ -161,28 +188,28 @@ impl OrtSession {
         // Allocates (and zeroes) the cache on the device.
         let _gate = crate::gpu_shared();
         let allocator = Allocator::new(&self.real.session, device_memory).map_err(map_ort_err)?;
-        let dims = Shape::new(shape.iter().map(|dim| *dim as i64));
-        let mut layers = Vec::with_capacity(pairs.len());
-        for pair in pairs {
+        let mut owners = Vec::with_capacity(layers.len());
+        for (layer, element) in layers.iter().zip(&elements) {
+            let dims = Shape::new(layer.shape.iter().map(|dim| *dim as i64));
             let owner = match element {
-                TensorElement::F16 => cache_tensor::<f16>(&allocator, dims.clone(), zeroed)?,
-                TensorElement::F32 => cache_tensor::<f32>(&allocator, dims.clone(), zeroed)?,
+                TensorElement::F16 => cache_tensor::<f16>(&allocator, dims, zeroed)?,
+                TensorElement::F32 => cache_tensor::<f32>(&allocator, dims, zeroed)?,
                 other => {
                     return Err(InfraError::Backend(format!(
                         "shared KV cache element type {other:?} is not supported"
                     )))
                 }
             };
-            layers.push((pair.clone(), owner));
+            owners.push((layer.pair.clone(), owner, layer.shape, *element));
         }
         let store = Arc::new(KvStore {
-            layers,
-            shape,
-            element,
+            shape: layers[0].shape,
+            element: elements[0],
+            layers: owners,
             device: (self.provider, self.device_id),
             _allocator: allocator,
         });
-        self.bind_kv_store(store, logits_output)
+        self.bind_kv_store(store, host_outputs)
     }
 
     /// Binds this session to the cache of `other` (made for another session
@@ -196,6 +223,15 @@ impl OrtSession {
         other: &SharedKvBinding,
         logits_output: &str,
     ) -> Result<SharedKvBinding> {
+        self.share_kv_binding_outputs(other, &[logits_output])
+    }
+
+    /// [`Self::share_kv_binding`] returning every `host_outputs` tensor.
+    pub fn share_kv_binding_outputs(
+        &self,
+        other: &SharedKvBinding,
+        host_outputs: &[&str],
+    ) -> Result<SharedKvBinding> {
         let store = Arc::clone(&other.store);
         if store.device != (self.provider, self.device_id) || self.whole_session_cpu_fallback_used()
         {
@@ -204,55 +240,53 @@ impl OrtSession {
                 store.device, self.provider, self.device_id
             )));
         }
-        let pairs = store
+        let layers = store
             .layers
             .iter()
-            .map(|(pair, _)| pair.clone())
+            .map(|(pair, _, shape, _)| SharedKvLayer {
+                pair: pair.clone(),
+                shape: *shape,
+            })
             .collect::<Vec<_>>();
-        let element = shared_kv_element(self.metadata(), &pairs, store.shape)?;
-        if element != store.element {
-            return Err(InfraError::Backend(format!(
-                "shared KV cache is {:?}; this session expects {element:?}",
-                store.element
-            )));
+        let elements = shared_kv_elements(self.metadata(), &layers)?;
+        for ((pair, _, _, element), expected) in store.layers.iter().zip(elements) {
+            if *element != expected {
+                return Err(InfraError::Backend(format!(
+                    "shared KV cache `{}` is {element:?}; this session expects {expected:?}",
+                    pair.past_input
+                )));
+            }
         }
-        self.bind_kv_store(store, logits_output)
+        self.bind_kv_store(store, host_outputs)
     }
 
-    fn bind_kv_store(&self, store: Arc<KvStore>, logits_output: &str) -> Result<SharedKvBinding> {
-        if !self
-            .metadata()
-            .outputs
-            .iter()
-            .any(|output| output.name == logits_output)
-        {
-            return Err(InfraError::Backend(format!(
-                "shared KV binding logits output `{logits_output}` is not a graph output"
-            )));
-        }
-        let bytes = store.shape.iter().product::<usize>()
-            * element_size(store.element).expect("cache element is F16 or F32");
+    fn bind_kv_store(&self, store: Arc<KvStore>, host_outputs: &[&str]) -> Result<SharedKvBinding> {
+        check_host_outputs(self.metadata(), host_outputs)?;
         let mut binding = self.real.session.create_binding().map_err(map_ort_err)?;
-        for (pair, owner) in &store.layers {
+        for (pair, owner, shape, element) in &store.layers {
+            let bytes = shape.iter().product::<usize>()
+                * element_size(*element).expect("cache element is F16 or F32");
             // Views borrow the store's memory; the binding holds them and is
             // dropped before the store.
-            let past = device_view(owner, &store.shape, bytes, &pair.past_input)?;
+            let past = device_view(owner, shape, bytes, &pair.past_input)?;
             binding
                 .bind_input(pair.past_input.as_str(), &past)
                 .map_err(map_ort_err)?;
-            let present = device_view(owner, &store.shape, bytes, &pair.present_output)?;
+            let present = device_view(owner, shape, bytes, &pair.present_output)?;
             binding
                 .bind_output(pair.present_output.as_str(), present)
                 .map_err(map_ort_err)?;
         }
-        binding
-            .bind_output_to_device(logits_output, &host_output_memory()?)
-            .map_err(map_ort_err)?;
+        for output in host_outputs {
+            binding
+                .bind_output_to_device(*output, &host_output_memory()?)
+                .map_err(map_ort_err)?;
+        }
         Ok(SharedKvBinding {
             drop_gate: Default::default(),
             binding,
             session: self.real.session.inner(),
-            logits_output: logits_output.to_string(),
+            host_outputs: host_outputs.iter().map(|name| name.to_string()).collect(),
             store,
         })
     }
@@ -264,7 +298,36 @@ impl OrtSession {
         binding: &mut SharedKvBinding,
         host_inputs: Vec<OrtTensorInput>,
     ) -> Result<OrtTensorOutput> {
+        first_output(self.run_kv_binding(binding, host_inputs, None)?)
+    }
+
+    /// One step returning every host output of the binding, in its order.
+    pub fn run_shared_kv_binding_outputs(
+        &mut self,
+        binding: &mut SharedKvBinding,
+        host_inputs: Vec<OrtTensorInput>,
+    ) -> Result<Vec<OrtTensorOutput>> {
         self.run_kv_binding(binding, host_inputs, None)
+    }
+
+    /// [`Self::run_shared_kv_binding_outputs`], then shrinks this session's
+    /// device arena (see [`Self::run_shared_kv_binding_releasing_memory`]).
+    pub fn run_shared_kv_binding_outputs_releasing_memory(
+        &mut self,
+        binding: &mut SharedKvBinding,
+        host_inputs: Vec<OrtTensorInput>,
+    ) -> Result<Vec<OrtTensorOutput>> {
+        let shrink = self.arena_name();
+        self.run_kv_binding(binding, host_inputs, shrink.as_deref())
+    }
+
+    fn arena_name(&self) -> Option<String> {
+        match (self.provider, self.device_id) {
+            (ProviderKind::Cuda, Some(device)) if !self.whole_session_cpu_fallback_used() => {
+                Some(format!("gpu:{device}"))
+            }
+            _ => None,
+        }
     }
 
     /// [`Self::run_shared_kv_binding`], then shrinks this session's device
@@ -276,13 +339,8 @@ impl OrtSession {
         binding: &mut SharedKvBinding,
         host_inputs: Vec<OrtTensorInput>,
     ) -> Result<OrtTensorOutput> {
-        let shrink = match (self.provider, self.device_id) {
-            (ProviderKind::Cuda, Some(device)) if !self.whole_session_cpu_fallback_used() => {
-                Some(format!("gpu:{device}"))
-            }
-            _ => None,
-        };
-        self.run_kv_binding(binding, host_inputs, shrink.as_deref())
+        let shrink = self.arena_name();
+        first_output(self.run_kv_binding(binding, host_inputs, shrink.as_deref())?)
     }
 
     fn run_kv_binding(
@@ -290,7 +348,7 @@ impl OrtSession {
         binding: &mut SharedKvBinding,
         host_inputs: Vec<OrtTensorInput>,
         shrink_arenas: Option<&str>,
-    ) -> Result<OrtTensorOutput> {
+    ) -> Result<Vec<OrtTensorOutput>> {
         if !Arc::ptr_eq(&binding.session, &self.real.session.inner()) {
             return Err(InfraError::Backend(
                 "shared KV binding was used with a different session".to_string(),
@@ -323,12 +381,14 @@ impl OrtSession {
                 .bind_input(name, &value)
                 .map_err(map_ort_err)?;
         }
-        // Logits are host outputs whose shape may follow the input length
-        // (graphs without a pruned LM head); rebind so ORT allocates anew.
-        binding
-            .binding
-            .bind_output_to_device(&binding.logits_output, &host_output_memory()?)
-            .map_err(map_ort_err)?;
+        // Host outputs may change shape with the inputs (logits of every
+        // position, a batch); rebind so ORT allocates anew.
+        for output in &binding.host_outputs {
+            binding
+                .binding
+                .bind_output_to_device(output, &host_output_memory()?)
+                .map_err(map_ort_err)?;
+        }
         let outputs = match shrink_arenas {
             None => self
                 .real
@@ -346,19 +406,60 @@ impl OrtSession {
                     .map_err(map_ort_err)?
             }
         };
-        let mut logits = None;
+        let mut found = binding
+            .host_outputs
+            .iter()
+            .map(|_| None)
+            .collect::<Vec<Option<OrtTensorOutput>>>();
         for (name, value) in outputs {
-            if name == binding.logits_output {
-                logits = Some(extract_host_logits(name, value)?);
+            if let Some(index) = binding.host_outputs.iter().position(|o| o == name) {
+                found[index] = Some(extract_host_output(name, value)?);
             }
         }
-        logits.ok_or_else(|| {
-            InfraError::Backend(format!(
-                "shared KV run returned no `{}` output",
-                binding.logits_output
-            ))
-        })
+        found
+            .into_iter()
+            .zip(&binding.host_outputs)
+            .map(|(output, name)| {
+                output.ok_or_else(|| {
+                    InfraError::Backend(format!("shared KV run returned no `{name}` output"))
+                })
+            })
+            .collect()
     }
+}
+
+fn first_output(outputs: Vec<OrtTensorOutput>) -> Result<OrtTensorOutput> {
+    outputs
+        .into_iter()
+        .next()
+        .ok_or_else(|| InfraError::Backend("shared KV run returned no output".to_string()))
+}
+
+/// The same shape for every pair (the uniform-cache API).
+fn uniform(pairs: &[SharedKvPair], shape: [usize; 4]) -> Result<Vec<SharedKvLayer>> {
+    Ok(pairs
+        .iter()
+        .map(|pair| SharedKvLayer {
+            pair: pair.clone(),
+            shape,
+        })
+        .collect())
+}
+
+fn check_host_outputs(metadata: &SessionMetadata, host_outputs: &[&str]) -> Result<()> {
+    if host_outputs.is_empty() {
+        return Err(InfraError::Backend(
+            "shared KV binding needs at least one host output".to_string(),
+        ));
+    }
+    for name in host_outputs {
+        if !metadata.outputs.iter().any(|output| output.name == *name) {
+            return Err(InfraError::Backend(format!(
+                "shared KV binding host output `{name}` is not a graph output"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn host_output_memory() -> Result<MemoryInfo<'static>> {
@@ -385,13 +486,15 @@ where
     Ok(owner.into_dyn())
 }
 
-fn shared_kv_element(
+/// The element type of each layer's graph input (checked against its shape).
+fn shared_kv_elements(
     metadata: &SessionMetadata,
-    pairs: &[SharedKvPair],
-    shape: [usize; 4],
-) -> Result<TensorElement> {
-    let mut element = None;
-    for pair in pairs {
+    layers: &[SharedKvLayer],
+) -> Result<Vec<TensorElement>> {
+    let mut elements = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let pair = &layer.pair;
+        let shape = layer.shape;
         let input = metadata
             .inputs
             .iter()
@@ -428,27 +531,18 @@ fn shared_kv_element(
                 )));
             }
         }
-        match element {
-            None => element = Some(input.element_type),
-            Some(existing) if existing != input.element_type => {
-                return Err(InfraError::Backend(format!(
-                    "shared KV inputs mix {existing:?} and {:?}",
-                    input.element_type
-                )))
-            }
-            Some(_) => {}
-        }
+        elements.push(input.element_type);
     }
-    element.ok_or_else(|| InfraError::Backend("shared KV binding has no layers".to_string()))
+    Ok(elements)
 }
 
-fn extract_host_logits(name: &str, value: DynValue) -> Result<OrtTensorOutput> {
+fn extract_host_output(name: &str, value: DynValue) -> Result<OrtTensorOutput> {
     let value = value
         .downcast::<DynTensorValueType>()
         .map_err(map_ort_err)?;
     if !value.memory_info().is_cpu_accessible() {
         return Err(InfraError::Backend(format!(
-            "logits output `{name}` is not CPU accessible"
+            "host output `{name}` is not CPU accessible"
         )));
     }
     if let Ok((shape, data)) = value.try_extract_tensor::<f32>() {
@@ -465,8 +559,15 @@ fn extract_host_logits(name: &str, value: DynValue) -> Result<OrtTensorOutput> {
             data: OrtTensorData::F16(data.to_vec()),
         });
     }
+    if let Ok((shape, data)) = value.try_extract_tensor::<i64>() {
+        return Ok(OrtTensorOutput {
+            name: name.to_string(),
+            shape: shape_to_usize(name, shape)?,
+            data: OrtTensorData::I64(data.to_vec()),
+        });
+    }
     Err(InfraError::Backend(format!(
-        "logits output `{name}` is neither FP32 nor FP16"
+        "host output `{name}` is not FP32, FP16 or INT64"
     )))
 }
 

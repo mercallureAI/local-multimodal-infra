@@ -683,8 +683,15 @@ pub enum InferenceInput {
         #[serde(default)]
         options: ChatOptions,
     },
+    /// Document OCR. `image` is one single-page document (the original
+    /// form); `documents` are documents of one or more pages each, in page
+    /// order. The worker decodes documents in parallel; a document's pages
+    /// are parsed together (cross-page context).
     OcrRecognize {
-        image: FileRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<FileRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        documents: Vec<OcrDocument>,
     },
     OcrLines {
         image: FileRef,
@@ -708,8 +715,11 @@ impl InferenceInput {
     pub fn files_mut(&mut self) -> Vec<&mut FileRef> {
         match self {
             Self::AsrTranscribe { audio } => vec![audio],
+            Self::OcrRecognize { image, documents } => image
+                .iter_mut()
+                .chain(documents.iter_mut().flat_map(|doc| doc.pages.iter_mut()))
+                .collect(),
             Self::ObjectDetect { image }
-            | Self::OcrRecognize { image }
             | Self::OcrLines { image }
             | Self::DepthEstimate { image, .. }
             | Self::ImageNsfw { image } => vec![image],
@@ -763,8 +773,13 @@ pub enum InferenceOutput {
         #[serde(default)]
         timings: ChatTimings,
     },
+    /// `text`: the text of every document, in order, separated by a blank
+    /// line (with one document, its text); `documents`: each document's
+    /// text and pages.
     OcrText {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        documents: Vec<OcrDocumentText>,
     },
     OcrLines {
         lines: Vec<OcrLine>,
@@ -811,6 +826,75 @@ impl InferenceOutput {
             | Self::Accepted { .. } => Vec::new(),
         }
     }
+}
+
+/// The pages of one document, in order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrDocument {
+    pub pages: Vec<FileRef>,
+}
+
+/// How the pages of an `ocr.recognize` request form documents (`mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrMode {
+    /// All pages are one document, parsed together (cross-page context).
+    #[default]
+    Document,
+    /// Each page is its own document; the pages are decoded in parallel.
+    Pages,
+}
+
+impl OcrMode {
+    /// `document` (default when absent) or `pages`.
+    pub fn parse(value: Option<&serde_json::Value>) -> std::result::Result<Self, String> {
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(Self::Document),
+            Some(serde_json::Value::String(text)) => match text.trim() {
+                "" | "document" => Ok(Self::Document),
+                "pages" | "page" => Ok(Self::Pages),
+                other => Err(format!("ocr mode `{other}` is not `document` or `pages`")),
+            },
+            Some(other) => Err(format!("ocr mode must be a string, got {other}")),
+        }
+    }
+
+    /// `pages` grouped into documents by this mode.
+    pub fn group(self, pages: Vec<FileRef>) -> Vec<OcrDocument> {
+        match self {
+            Self::Document if pages.is_empty() => Vec::new(),
+            Self::Document => vec![OcrDocument { pages }],
+            Self::Pages => pages
+                .into_iter()
+                .map(|page| OcrDocument { pages: vec![page] })
+                .collect(),
+        }
+    }
+}
+
+impl InferenceInput {
+    /// The documents of an `OcrRecognize` input: `image` first (as a
+    /// one-page document), then `documents`.
+    pub fn ocr_documents(image: &Option<FileRef>, documents: &[OcrDocument]) -> Vec<Vec<FileRef>> {
+        image
+            .iter()
+            .map(|image| vec![image.clone()])
+            .chain(documents.iter().map(|doc| doc.pages.clone()))
+            .collect()
+    }
+}
+
+/// One document's OCR result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrDocumentText {
+    /// The model's output: `<PAGE>` before each page, each block as
+    /// `<BLOCK>category[x1, y1, x2, y2]<FORK>text` (coordinates 0-999).
+    pub text: String,
+    /// The text of each page (the output split at `<PAGE>`), in order.
+    pub pages: Vec<String>,
+    pub generated_tokens: usize,
+    /// `stop` (the model ended the document) or `length` (token budget).
+    pub finish_reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

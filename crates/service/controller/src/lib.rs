@@ -1246,14 +1246,32 @@ impl ControllerState {
                     })
                     .and_then(to_ref)?,
             },
-            local_core::TaskKind::OcrRecognize => InferenceInput::OcrRecognize {
-                image: uploaded("image")
-                    .or_else(first_file)
-                    .ok_or_else(|| {
-                        InfraError::BadRequest("ocr.recognize requires an image upload".to_string())
+            local_core::TaskKind::OcrRecognize => {
+                let pages = status
+                    .uploads
+                    .iter()
+                    .filter(|upload| upload.uploaded)
+                    .collect::<Vec<_>>();
+                if pages.is_empty() {
+                    return Err(InfraError::BadRequest(
+                        "ocr.recognize requires an image upload".to_string(),
+                    ));
+                }
+                let documents = ocr_task_documents(&pages, &status.params)?
+                    .into_iter()
+                    .map(|group| {
+                        group
+                            .into_iter()
+                            .map(&to_ref)
+                            .collect::<Result<Vec<_>>>()
+                            .map(|pages| local_core::OcrDocument { pages })
                     })
-                    .and_then(to_ref)?,
-            },
+                    .collect::<Result<Vec<_>>>()?;
+                InferenceInput::OcrRecognize {
+                    image: None,
+                    documents,
+                }
+            }
             local_core::TaskKind::OcrLines => InferenceInput::OcrLines {
                 image: uploaded("image")
                     .or_else(first_file)
@@ -2249,12 +2267,68 @@ async fn write_temp_image(
     })
 }
 
+/// The uploads of an `ocr.recognize` task grouped into documents: by
+/// `params.documents` (lists of upload indices, slot names or file names),
+/// else by `params.mode` (`document`: one document, `pages`: one per page),
+/// uploads in their order.
+fn ocr_task_documents<'a>(
+    pages: &[&'a TaskUploadSlot],
+    params: &BTreeMap<String, serde_json::Value>,
+) -> Result<Vec<Vec<&'a TaskUploadSlot>>> {
+    let Some(groups) = params.get("documents") else {
+        let mode =
+            local_core::OcrMode::parse(params.get("mode")).map_err(InfraError::BadRequest)?;
+        return Ok(match mode {
+            local_core::OcrMode::Document => vec![pages.to_vec()],
+            local_core::OcrMode::Pages => pages.iter().map(|page| vec![*page]).collect(),
+        });
+    };
+    let bad =
+        |message: String| InfraError::BadRequest(format!("ocr.recognize documents: {message}"));
+    let groups = groups
+        .as_array()
+        .ok_or_else(|| bad("must be an array of page lists".to_string()))?;
+    let find = |item: &serde_json::Value| -> Result<&'a TaskUploadSlot> {
+        match item {
+            serde_json::Value::Number(index) => index
+                .as_u64()
+                .and_then(|index| pages.get(index as usize).copied())
+                .ok_or_else(|| bad(format!("no uploaded file {index}"))),
+            serde_json::Value::String(name) => pages
+                .iter()
+                .copied()
+                .find(|page| page.slot == *name || page.file_name == *name)
+                .ok_or_else(|| bad(format!("no uploaded file `{name}`"))),
+            other => Err(bad(format!("{other} is not a file index or name"))),
+        }
+    };
+    let documents = groups
+        .iter()
+        .map(|group| {
+            let items = group
+                .as_array()
+                .ok_or_else(|| bad("each document must be an array".to_string()))?;
+            if items.is_empty() {
+                return Err(bad("a document has no pages".to_string()));
+            }
+            items.iter().map(find).collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if documents.is_empty() {
+        return Err(bad("is empty".to_string()));
+    }
+    Ok(documents)
+}
+
 /// The input of a one-image task kind.
 fn image_task_input(kind: local_core::TaskKind, image: FileRef) -> Result<InferenceInput> {
     use local_core::TaskKind;
     Ok(match kind {
         TaskKind::ObjectDetect => InferenceInput::ObjectDetect { image },
-        TaskKind::OcrRecognize => InferenceInput::OcrRecognize { image },
+        TaskKind::OcrRecognize => InferenceInput::OcrRecognize {
+            image: Some(image),
+            documents: Vec::new(),
+        },
         TaskKind::OcrLines => InferenceInput::OcrLines { image },
         TaskKind::ImageNsfw => InferenceInput::ImageNsfw { image },
         TaskKind::DepthEstimate => InferenceInput::DepthEstimate { image, grid: None },

@@ -10,7 +10,7 @@ use std::{
 };
 
 pub const MANIFEST_FILE: &str = "manifest.json";
-pub const MANIFEST_SCHEMA: &str = "local.unlimited_ocr.package.v1";
+pub const MANIFEST_SCHEMA: &str = "local.unlimited_ocr.package.v2";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PackageManifest {
@@ -50,17 +50,32 @@ pub struct PackageRuntime {
     pub image_size: u32,
     pub image_tokens_per_page: usize,
     pub image_token_id: u32,
+    pub page_token_id: u32,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
-    pub prompt: String,
+    /// Text after the page images (`Multi page parsing.`).
+    pub instruction: String,
     pub num_hidden_layers: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
+    /// Router key width (one head).
+    pub router_dim: usize,
     pub hidden_size: usize,
-    /// Upstream R-SWA ring: generated tokens keep at most this many KV slots.
-    pub sliding_window: usize,
+    /// SR-SWA: blocks of `block_size` tokens, a `local_window` read without
+    /// bias, a `ring` of generated slots after the block region, which is at
+    /// least `min_blocks` blocks (the router's top-16).
+    pub block_size: usize,
+    pub local_window: usize,
+    pub ring: usize,
+    pub min_blocks: usize,
+    /// Logits per row the graphs return (best first).
+    pub top_logits: usize,
     pub no_repeat_ngram_size: usize,
-    pub ngram_window: usize,
+    /// n-gram ban window of one-page and of multi-page documents.
+    pub ngram_window_page: usize,
+    pub ngram_window_document: usize,
+    /// Page-count guard: a page this long is closed (the next `<PAGE>` forced).
+    pub max_page_tokens: usize,
 }
 
 #[derive(Debug, Clone)]

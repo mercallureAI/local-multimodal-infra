@@ -858,10 +858,13 @@ fn task_kind_guide(kind: local_core::TaskKind) -> Value {
             "output": "depth_map: cols, rows, max_depth, depth (meters, row by row from the top)",
         }),
         OcrRecognize => json!({
-            "does": "Document OCR of one page: its text with layout, tables as HTML.",
-            "files": image("one page image"),
-            "params": {},
-            "output": "ocr_text: text, each block preceded by <|det|>category [x1, y1, x2, y2]<|/det|> (coordinates 0-999)",
+            "does": "Document OCR (layout, tables as HTML) of one or more pages; several documents decode in parallel.",
+            "files": [{ "role": "image", "required": true, "repeatable": true, "what": "page images (PNG, JPEG or BMP), one file per page, in page order" }],
+            "params": {
+                "mode": "string, default \"document\": all files are one document parsed together (cross-page context); \"pages\": each file is its own document, all decoded in parallel",
+                "documents": "array of page lists (upload indices from 0, slot or file names), e.g. [[0,1,2],[3]]: several documents in one task; overrides mode",
+            },
+            "output": "ocr_text: text (all documents, blank line between), documents[{text, pages[], generated_tokens, finish_reason}]; each page starts with <PAGE>, each block <BLOCK>category[x1, y1, x2, y2]<FORK>text (coordinates 0-999)",
         }),
         OcrLines => json!({
             "does": "Text lines in a photo, screenshot or game frame, with boxes.",

@@ -108,7 +108,9 @@ Check a running controller with the official Python SDK:
 `POST /rpc/infer` takes the generic task methods and the direct methods
 `asr_transcribe`, `tts_synthesize`, `object_detect`, `ocr_recognize`,
 `text_embed`, `text_rerank` and `sign_asset_urls` (the MCP catalog no longer
-has these); `POST /rpc/admin` the admin ones. Requests are plain
+has these); `POST /rpc/admin` the admin ones. `ocr_recognize` takes one
+`image`, `images` with `mode` (`document` / `pages`) or `documents` (lists of
+pages), decoded in parallel ([OCR](models/ocr.md#calling)). Requests are plain
 JSON-RPC 2.0:
 
 ```bash

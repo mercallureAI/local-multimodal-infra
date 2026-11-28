@@ -934,8 +934,8 @@ impl LoadedModel {
             (
                 LoadedModel::UnlimitedOcr(adapter),
                 TaskKind::OcrRecognize,
-                InferenceInput::OcrRecognize { image },
-            ) => adapter.ocr_recognize(image),
+                InferenceInput::OcrRecognize { image, documents },
+            ) => adapter.ocr_recognize(image, documents),
             #[cfg(feature = "ocr")]
             (
                 LoadedModel::Ppocrv5Mobile(adapter),

@@ -58,7 +58,7 @@
 | 模型 | 说明 | 精度 | 获取 | 硬件 |
 | --- | --- | --- | --- | --- |
 | `ppocrv5-mobile-onnx` | PP-OCRv5 文字行：场景文字、界面、名牌；也用于读取待审核图片中的文字 | FP32 | 下载 | CPU / GPU |
-| `unlimited-ocr-onnx` | Unlimited-OCR 整页文档：版面坐标、HTML 表格 | FP16 + INT8 专家 | 导出 | 仅 GPU |
+| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 单页或多页文档、多文档并行：版面坐标、HTML 表格 | FP16 + INT8 专家 | 导出 | 仅 GPU |
 
 ### 内容审核 · [文档](docs/models/moderation.md)
 
@@ -198,7 +198,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 - [QwenAudio/Fun-ASR](https://github.com/QwenAudio/Fun-ASR)：Fun-ASR-Nano 的模型结构、提示词与推理流程
 - [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics)：YOLO 预处理、输出解码与 COCO 标签
 - [PaddlePaddle/PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)：PP-OCRv5、DB 检测后处理与 CTC 解码
-- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR)：预处理、提示词、R-SWA 与防重复采样
+- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR)（Unlimited-OCR-2）：预处理、多页提示词、SR-SWA、页数守卫与防重复采样
 - [index-tts/index-tts](https://github.com/index-tts/index-tts)、[DakeQQ/Text-to-Speech-TTS-ONNX](https://github.com/DakeQQ/Text-to-Speech-TTS-ONNX)：IndexTTS 及其 ONNX 导出与推理
 - [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)：Qwen3-TTS（`qwen-tts`），导出与校验的参考
 - [PaddlePaddle/PaddleSpeech](https://github.com/PaddlePaddle/PaddleSpeech)、[wetext-rs](https://github.com/SpenserCai/wetext-rs)（[wetext](https://github.com/pengzhendong/wetext)）、[jieba-rs](https://github.com/messense/jieba-rs)：中文 TTS 前端（见[实现说明](docs/implementation-notes.md#mandarin-text-frontend-zh-tts-frontend)）
