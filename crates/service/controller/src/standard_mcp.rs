@@ -514,7 +514,7 @@ fn tool_definitions(access: McpAccess) -> Vec<Tool> {
             (
                 "files",
                 described(
-                    array_schema(),
+                    array_of(task_file_schema()),
                     "Input files, e.g. [{\"name\": \"photo.jpg\", \"role\": \"image\", \"mime\": \"image/jpeg\", \"required\": true}]; give an \"asset_uri\" from sign_assets instead of uploading to the task.",
                 ),
             ),
@@ -662,10 +662,98 @@ fn asset_sign_schema() -> JsonObject {
     object_schema(&[(
         "items",
         described(
-            array_schema(),
+            array_of(asset_sign_item_schema()),
             "e.g. [{\"operation\": \"upload\", \"kind\": \"material\", \"path\": \"photo.jpg\", \"content_type\": \"image/jpeg\"}]",
         ),
     )])
+}
+
+/// One `sign_assets` item, as `AssetSignItem` reads it.
+fn asset_sign_item_schema() -> JsonObject {
+    required(
+        object_schema(&[
+            (
+                "operation",
+                described(
+                    enum_of(&["upload", "download"]),
+                    "upload: POST the bytes to signed_url; download: GET the asset.",
+                ),
+            ),
+            (
+                "kind",
+                described(
+                    enum_of(&["material", "artifact"]),
+                    "With path: material for inputs you upload, artifact for task outputs.",
+                ),
+            ),
+            (
+                "path",
+                described(string_schema(), "Asset path within kind, e.g. photo.jpg."),
+            ),
+            (
+                "uri",
+                described(
+                    string_schema(),
+                    "An assets:// uri, instead of kind and path.",
+                ),
+            ),
+            (
+                "content_type",
+                described(string_schema(), "MIME type of an upload, e.g. image/jpeg."),
+            ),
+            (
+                "ttl_sec",
+                described(
+                    integer_schema(),
+                    "Upload: seconds the asset is kept (default by kind).",
+                ),
+            ),
+            (
+                "expires",
+                described(
+                    json_object(json!({"type": ["string", "integer"]})),
+                    "Upload: \"never\", or seconds the asset is kept; overrides ttl_sec.",
+                ),
+            ),
+            (
+                "url_ttl_sec",
+                described(
+                    integer_schema(),
+                    "Seconds the signed URL stays valid (default 600).",
+                ),
+            ),
+        ]),
+        &["operation"],
+    )
+}
+
+/// One `files` entry of a task, as `TaskFileRequirement` reads it.
+fn task_file_schema() -> JsonObject {
+    required(
+        object_schema(&[
+            (
+                "name",
+                described(string_schema(), "File name, e.g. photo.jpg."),
+            ),
+            (
+                "role",
+                described(
+                    string_schema(),
+                    "What the file is for (list_models names the roles), e.g. image, audio.",
+                ),
+            ),
+            ("mime", described(string_schema(), "e.g. image/jpeg.")),
+            (
+                "asset_uri",
+                described(
+                    string_schema(),
+                    "An uploaded asset's uri from sign_assets, instead of uploading to the task.",
+                ),
+            ),
+            ("required", bool_schema()),
+        ]),
+        &["name"],
+    )
 }
 
 /// Task kinds a task can run (`voice.realtime` is a WebSocket).
@@ -840,8 +928,32 @@ fn bool_schema() -> JsonObject {
     typed_schema("boolean")
 }
 
-fn array_schema() -> JsonObject {
-    typed_schema("array")
+fn array_of(items: JsonObject) -> JsonObject {
+    let mut schema = typed_schema("array");
+    schema.insert("items".to_string(), Value::Object(items));
+    schema
+}
+
+fn integer_schema() -> JsonObject {
+    typed_schema("integer")
+}
+
+fn enum_of(values: &[&str]) -> JsonObject {
+    let mut schema = string_schema();
+    schema.insert("enum".to_string(), json!(values));
+    schema
+}
+
+fn required(mut schema: JsonObject, names: &[&str]) -> JsonObject {
+    schema.insert("required".to_string(), json!(names));
+    schema
+}
+
+fn json_object(value: Value) -> JsonObject {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 fn typed_schema(kind: &str) -> JsonObject {
@@ -854,6 +966,44 @@ fn typed_schema(kind: &str) -> JsonObject {
 mod tests {
     use super::*;
     use local_registry::ModelRegistry;
+
+    /// Arrays declare their items: clients that type tool arguments from the
+    /// schema (Codex code mode) took a bare array for `string[]`.
+    #[test]
+    fn task_files_and_signed_assets_declare_their_items() {
+        let tools = tool_definitions(McpAccess::Infer)
+            .into_iter()
+            .map(|tool| {
+                let schema = serde_json::to_value(&tool).expect("serialize tool");
+                (tool.name.to_string(), schema["inputSchema"].clone())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let item = &tools["sign_assets"]["properties"]["items"]["items"];
+        assert_eq!(item["type"], "object");
+        assert_eq!(item["required"], json!(["operation"]));
+        assert_eq!(
+            item["properties"]["operation"]["enum"],
+            json!(["upload", "download"])
+        );
+        assert_eq!(
+            item["properties"]["kind"]["enum"],
+            json!(["material", "artifact"])
+        );
+        for name in ["run_task", "create_task"] {
+            let file = &tools[name]["properties"]["files"]["items"];
+            assert_eq!(file["type"], "object", "{name}");
+            assert_eq!(file["required"], json!(["name"]), "{name}");
+            assert_eq!(file["properties"]["asset_uri"]["type"], "string");
+        }
+        // The example items parse as the requests they describe.
+        serde_json::from_value::<AssetSignRequest>(json!({"items": [
+            {"operation": "upload", "kind": "material", "path": "a.jpg",
+             "content_type": "image/jpeg", "ttl_sec": 60, "url_ttl_sec": 60},
+            {"operation": "download", "uri": "assets://material/a.jpg"},
+            {"operation": "upload", "kind": "artifact", "path": "b.wav", "expires": "never"},
+        ]}))
+        .expect("sign request");
+    }
 
     #[test]
     fn inference_tools_expose_url_result_policy() {
