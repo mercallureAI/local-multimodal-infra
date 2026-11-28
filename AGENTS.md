@@ -57,6 +57,7 @@ Repo-specific instructions for future OpenCode agents. Higher-priority user inst
 
 ## Verification commands
 
+- On NixOS use the flake shells: `nix develop` (Rust, CUDA 12.8 + cuDNN 9.27 on `LD_LIBRARY_PATH`, ONNX Runtime fetched into `target/{release,debug}` with `ORT_DYLIB_PATH` set) and `nix develop .#ocr-export` (adds `.venv-ocr-export` for the Unlimited-OCR export/parity Python tools); see `docs/getting-started.md#nix-nixos--linux-x86_64`. Run cargo, tests and the smoke harness inside the default shell.
 - ONNX Runtime 1.31 is loaded at run time (ort `load-dynamic`): run `python -m scripts.local.fetch_onnxruntime` (if GitHub downloads fail, put the release archive in `target/ort-cache`; its digest is still checked) to put the pinned libraries beside `target/{release,debug}` binaries; tests that create ORT sessions also need `ORT_DYLIB_PATH=<that onnxruntime.dll/.so>` because test binaries run from `target/<profile>/deps`. On Windows never let it fall back to `System32\onnxruntime.dll`.
 - Cheap/default Rust checks: `cargo check --workspace --all-targets`, `cargo build --bins`, `cargo test --workspace`.
 - Opt-in real Unlimited-OCR tests (CUDA): `LOCAL_UNLIMITED_OCR_MODEL_DIR=workdir/models/unlimited-ocr-onnx cargo test --release -p local-adapter-unlimited-ocr --features cuda real_model_smoke_if_env_set -- --nocapture`; add `LOCAL_UNLIMITED_OCR_PAGES_DIR=<dir of page images>` and run `pages_dir_if_env_set` for a warm multi-page timing run.

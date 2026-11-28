@@ -85,6 +85,25 @@ never let it pick up `C:\Windows\System32\onnxruntime.dll`.
 Each model category is a cargo feature of the binaries (all on by default):
 an audio-only worker is `--no-default-features --features audio,cuda`.
 
+### Nix (NixOS / Linux x86_64)
+
+`flake.nix` has two shells (nixpkgs pinned to the workstation's commit):
+
+```bash
+nix develop              # Rust 1.99, Python 3.11 + uv, CUDA 12.8 + cuDNN 9.27 on LD_LIBRARY_PATH,
+                         # ONNX Runtime 1.31 put beside target/{release,debug}, ORT_DYLIB_PATH set
+nix develop .#ocr-export # the same tools plus .venv-ocr-export (torch / onnxruntime-gpu CUDA 13
+                         # wheels, scripts/local/requirements/unlimited-ocr-export.txt) for the
+                         # Unlimited-OCR export and parity scripts; reinstalled when the file changes
+```
+
+The ONNX Runtime download cache is `~/.cache/local-multimodal-infra/ort-cache`
+(`LMI_ORT_CACHE`), shared by every worktree. When the release archive cannot be
+downloaded, `fetch_onnxruntime` accepts the three Linux CUDA libraries unpacked
+in `<cache>/onnxruntime-linux-x64-gpu_cuda12-1.31.0/` and checks each one's
+SHA-256. In a fresh worktree, `git add flake.nix flake.lock` first: flakes only
+see tracked files.
+
 ## Checking a deployment
 
 The smoke harness builds, starts both services, sends real requests and

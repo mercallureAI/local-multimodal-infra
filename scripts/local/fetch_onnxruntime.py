@@ -8,9 +8,16 @@ libraries into each destination (default: target/release and target/debug).
 - The official GitHub release archives (the Docker images use the same Linux
   ones). The CUDA builds are the CUDA 12 ones, built with CUDA 12.8: on
   Windows put a CUDA 12.8+ runtime (cudart, cuBLAS) and cuDNN 9 on PATH. (The
-  onnxruntime-gpu 1.31 wheel on PyPI is a CUDA 13 build.)
+  onnxruntime-gpu 1.31 wheel on PyPI and the NuGet Gpu.Linux package are
+  CUDA 13 builds.)
+- When the archive cannot be downloaded (github.com/microsoft/onnxruntime
+  answered 404 in November 2026), the Linux CUDA libraries are also accepted
+  as an extracted copy: ``<cache>/<archive name without .tgz>/`` or
+  ``--from-dir DIR`` holding the three files, each checked against its own
+  SHA-256 (taken from the libraries the pinned archive unpacks to, e.g. in
+  /usr/local/lib of the nvidia-cuda12 worker image).
 
-    python -m scripts.local.fetch_onnxruntime [--cpu] [--dest DIR ...] [--cache DIR]
+    python -m scripts.local.fetch_onnxruntime [--cpu] [--dest DIR ...] [--cache DIR] [--from-dir DIR]
 """
 
 from __future__ import annotations
@@ -39,6 +46,8 @@ class Package:
     sha256: str
     # Member path suffixes to extract (matched against archive names).
     members: tuple[str, ...]
+    # SHA-256 of each extracted library, for an unpacked copy of the archive.
+    extracted: tuple[tuple[str, str], ...] = ()
 
 
 GITHUB = f"https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}"
@@ -64,6 +73,11 @@ PACKAGES = {
             f"/lib/libonnxruntime.so.{ORT_VERSION}",
             "/lib/libonnxruntime_providers_shared.so",
             "/lib/libonnxruntime_providers_cuda.so",
+        ),
+        (
+            (f"libonnxruntime.so.{ORT_VERSION}", "695362d785978cea2c4f8449e995f90239c6d125cae5f9a562efd953b50e75c1"),
+            ("libonnxruntime_providers_shared.so", "c6a12593396095f5670160e284c35d1700b7708cf3037b7042e2a5200ccae772"),
+            ("libonnxruntime_providers_cuda.so", "3c9ed16371ceed88267d03eb64dea7717ccd6138a75cf262ddebde2ef73133b2"),
         ),
     ),
     ("Linux", "cpu"): Package(
@@ -118,6 +132,31 @@ def extract(package: Package, data: bytes) -> dict[str, bytes]:
     return files
 
 
+def archive_stem(package: Package) -> str:
+    name = package.url.rsplit("/", 1)[1]
+    for suffix in (".tgz", ".zip"):
+        name = name.removesuffix(suffix)
+    return name
+
+
+def from_extracted(package: Package, directory: Path) -> dict[str, bytes]:
+    """The libraries of an unpacked archive, each checked against its pin."""
+    if not package.extracted:
+        raise SystemExit(f"[ort] no per-file pins for {package.url}; an extracted copy cannot be checked")
+    files: dict[str, bytes] = {}
+    for name, digest in package.extracted:
+        path = directory / name
+        if not path.is_file():
+            raise SystemExit(f"[ort] {path} is missing")
+        data = path.read_bytes()
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != digest:
+            raise SystemExit(f"[ort] SHA-256 mismatch for {path}: {actual} != {digest}")
+        files[name] = data
+    print(f"[ort] using the extracted libraries in {directory}")
+    return files
+
+
 def install(files: dict[str, bytes], dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
@@ -151,6 +190,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="download cache (default target/ort-cache); an archive already there is used if its digest matches",
     )
+    parser.add_argument(
+        "--from-dir",
+        type=Path,
+        default=None,
+        help="directory with the already extracted libraries (checked file by file) instead of the archive",
+    )
     args = parser.parse_args(argv)
     system = platform.system()
     key = (system, "cpu" if args.cpu else "cuda")
@@ -159,7 +204,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     root = repo_root()
     package = PACKAGES[key]
-    files = extract(package, download(package, args.cache or root / "target" / "ort-cache"))
+    cache = args.cache or root / "target" / "ort-cache"
+    unpacked = cache / archive_stem(package)
+    if args.from_dir is not None:
+        files = from_extracted(package, args.from_dir)
+    elif package.extracted and unpacked.is_dir():
+        files = from_extracted(package, unpacked)
+    else:
+        try:
+            files = extract(package, download(package, cache))
+        except SystemExit as error:
+            if not package.extracted:
+                raise
+            raise SystemExit(f"{error}\n[ort] or put the extracted libraries in {unpacked} (or pass --from-dir)") from None
     for dest in args.dest or [root / "target" / "release", root / "target" / "debug"]:
         install(files, dest)
     return 0

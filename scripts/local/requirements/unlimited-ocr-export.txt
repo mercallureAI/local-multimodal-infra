@@ -1,0 +1,20 @@
+# Unlimited-OCR-2 export / parity environment (`nix develop .#ocr-export`
+# creates .venv-ocr-export from this file). torch and onnxruntime-gpu 1.31 are
+# both CUDA 13 builds, so they share the pip CUDA libraries.
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.10.0
+torchvision==0.25.0
+# Upstream baidu/Unlimited-OCR-2 was tested with transformers 4.52.1 /
+# tokenizers 0.21.4 / huggingface-hub 0.36.0.
+transformers==4.52.1
+tokenizers==0.21.4
+huggingface-hub==0.36.0
+onnx==1.23.2
+onnxruntime-gpu[cuda,cudnn]==1.31.0
+safetensors
+numpy<2.4
+pillow
+einops==0.8.2
+addict==2.4.0
+easydict==1.13
+matplotlib
