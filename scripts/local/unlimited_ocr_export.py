@@ -85,6 +85,7 @@ PREFILL_GRAPH = "unlimited_ocr_prefill.onnx"
 DECODE_GRAPH = "unlimited_ocr_decode.onnx"
 LLM_DATA = "unlimited_ocr_llm.data"
 CUSTOM_OPS = "libuocr_ops.so"
+EMBEDDINGS = "unlimited_ocr_embed.f16"
 IMAGE_SIZE = 1024
 GRID = 16  # 1024 / 16 (SAM patch) / 4 (downsample)
 IMAGE_TOKENS = (GRID + 1) * GRID + 1
@@ -413,7 +414,21 @@ def keep_norms_fp32(module) -> None:
             child.forward = forward
 
 
-def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bool = True):
+EXPERT_PRECISIONS = {
+    # name: (bits, block size along K or None for per output channel)
+    "int8": (8, None),
+    "int4": (4, None),
+    "int4-b128": (4, 128),
+    "int4-b64": (4, 64),
+    "int4-b32": (4, 32),
+    "fp16": (16, None),
+}
+LM_HEAD_PRECISIONS = {"fp16": None, "int8": (8, 128), "int4": (4, 32)}
+
+
+def build_modules(model, vision_fp16: bool, expert_precision: str = "int8", build_llm: bool = True,
+                  lm_head_precision: str = "fp16", host_embeddings: bool = False):
+    expert_bits, expert_block = EXPERT_PRECISIONS[expert_precision]
     torch, nn, F = _lazy_imports()
     config = model.config
     inner = model.model
@@ -491,6 +506,7 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
         @staticmethod
         def symbolic(g, hidden, router_logits, fc1, scales1, fc2, scales2, top_k):
             empty = lambda: g.op("Constant", value_t=torch.tensor([], dtype=torch.float16))
+            extra = {"block_size_i": expert_block} if expert_block else {}
             return g.op(
                 "com.microsoft::QMoE",
                 hidden,
@@ -505,8 +521,22 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
                 activation_type_s="swiglu",
                 swiglu_fusion_i=2,
                 normalize_routing_weights_i=0,
-                expert_weight_bits_i=8,
+                expert_weight_bits_i=expert_bits,
+                **extra,
             )
+
+    class LinearNBits(torch.autograd.Function):
+        """``com.microsoft::MatMulNBits`` (weight-only int8/int4, block-wise,
+        symmetric); a plain FP16 MatMul of the dequantized weight when traced."""
+
+        @staticmethod
+        def forward(ctx, x16, packed, scales, reference, n, k, bits, block):
+            return torch.matmul(x16, reference)
+
+        @staticmethod
+        def symbolic(g, x16, packed, scales, reference, n, k, bits, block):
+            return g.op("com.microsoft::MatMulNBits", x16, packed, scales,
+                        K_i=k, N_i=n, bits_i=bits, block_size_i=block, accuracy_level_i=0)
 
     class ScatterRows(torch.autograd.Function):
         """``ScatterND(data, indices, updates)``: written in place when the
@@ -561,15 +591,41 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
         return nn.Parameter(weight.detach().to(torch.float16).clone(), requires_grad=False)
 
     def quantize_experts(weights):
-        """``[E, N, K]`` to CUTLASS-prepacked int8 ``[E, K, N]`` and FP16 scales ``[E, N]``."""
+        """``[E, N, K]`` to CUTLASS-prepacked int8/int4 ``[E, K, N*bits/8]`` and FP16
+        scales ``[E, N]`` (per output channel) or ``[E, N, K/block]`` (block-wise),
+        symmetric."""
         from onnxruntime.quantization.cuda_quantizer import CudaQuantizer
 
         packed, scales = [], []
         for expert in weights:
-            q, scale = CudaQuantizer.qmoe_per_channel_quantize(expert.detach().float().contiguous(), 8, True)
+            w = expert.detach().float().contiguous()
+            if expert_block:
+                q, scale = CudaQuantizer.qmoe_prepacked_blockwise_quantize(
+                    w, expert_bits, expert_block, symmetric=True, abs_scales=True)
+            else:
+                q, scale = CudaQuantizer.qmoe_per_channel_quantize(w, expert_bits, True)
             packed.append(q)
             scales.append(scale)
         return torch.stack(packed).contiguous(), torch.stack(scales).to(torch.float16).contiguous()
+
+    def quantize_linear(weight, bits, block):
+        """``[N, K]`` Linear weight to MatMulNBits ``[N, K/block, block*bits/8]``
+        uint8 and FP16 scales ``[N * K/block]`` (symmetric: zero point 2^(bits-1)),
+        plus the dequantized ``[K, N]`` FP16 weight for tracing."""
+        from onnxruntime.quantization.cuda_quantizer import CudaQuantizer
+
+        w = weight.detach().float().contiguous()
+        n, k = w.shape
+        q, scale = CudaQuantizer.matmulnbits_blockwise_quantize(
+            w, bits, block, symmetric=True, abs_scales=True, flatten_qweight=False)
+        scale = scale.reshape(n, k // block)
+        if bits == 4:
+            low, high = q & 0x0F, (q >> 4) & 0x0F
+            qu = torch.stack((low, high), dim=-1).reshape(n, k // block, block).float() - 8.0
+        else:
+            qu = q.reshape(n, k // block, block).float() - 128.0
+        deq = (qu * scale.float().unsqueeze(-1)).reshape(n, k).t().contiguous().half()
+        return q.contiguous(), scale.reshape(-1).to(torch.float16).contiguous(), deq
 
     def half_t(weight):
         """``[out, in]`` Linear weight stored ``[in, out]`` (the MatMul reads the
@@ -609,11 +665,11 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             super().__init__()
             self.top_k = moe.num_experts_per_tok
             self.router = full(moe.gate.weight.t().contiguous())
-            self.int8 = expert_bits == 8
+            self.quantized = expert_bits < 16
             gate = torch.stack([e.gate_proj.weight for e in moe.experts])
             up = torch.stack([e.up_proj.weight for e in moe.experts])
             down = torch.stack([e.down_proj.weight for e in moe.experts])
-            if self.int8:
+            if self.quantized:
                 fc1, scales1 = quantize_experts(torch.cat([gate, up], dim=1))
                 fc2, scales2 = quantize_experts(down)
                 self.register_buffer("fc1", fc1)
@@ -630,7 +686,7 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             flat = x.reshape(-1, x.shape[-1])
             logits = torch.matmul(flat, self.router)
             flat16 = flat.half()
-            if self.int8:
+            if self.quantized:
                 routed = QuantRoutedExperts.apply(
                     flat16, logits.half(), self.fc1, self.fc1_scales, self.fc2, self.fc2_scales, self.top_k
                 ).float()
@@ -721,11 +777,24 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
 
         def __init__(self):
             super().__init__()
-            self.embed = half(inner.embed_tokens.weight)
+            # Host embeddings: the graphs take `input_embeds` and the table stays
+            # out of device memory (the runtime looks the rows up).
+            self.host_embeddings = host_embeddings
+            if not host_embeddings:
+                self.embed = half(inner.embed_tokens.weight)
             self.layers = nn.ModuleList([Layer(layer, i) for i, layer in enumerate(inner.layers)])
             self.norm = full(inner.norm.weight)
             self.eps = inner.norm.variance_epsilon
-            self.lm_head = half_t(model.lm_head.weight)
+            self.lm_head_nbits = LM_HEAD_PRECISIONS[lm_head_precision]
+            if self.lm_head_nbits:
+                bits, block = self.lm_head_nbits
+                packed, scales, deq = quantize_linear(model.lm_head.weight, bits, block)
+                self.register_buffer("lm_head_q", packed)
+                self.register_buffer("lm_head_scales", scales)
+                self.register_buffer("lm_head_deq", deq, persistent=False)
+                self.vocab, self.hidden = model.lm_head.weight.shape
+            else:
+                self.lm_head = half_t(model.lm_head.weight)
             self.heads = config.num_attention_heads
 
         def run(self, hidden, rope_cos, rope_sin, kv_index, router_index, rows, local_mask, remote_mask, past):
@@ -736,7 +805,12 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
                                                    remote_mask, past[3 * i], past[3 * i + 1], past[3 * i + 2])
                 presents += [key, value, router]
             last = rms(hidden[:, -1, :], self.norm, self.eps)
-            logits = linear16(last.half(), self.lm_head).float()
+            if self.lm_head_nbits:
+                bits, block = self.lm_head_nbits
+                logits = LinearNBits.apply(last.half(), self.lm_head_q, self.lm_head_scales, self.lm_head_deq,
+                                           self.vocab, self.hidden, bits, block).float()
+            else:
+                logits = linear16(last.half(), self.lm_head).float()
             top_values, top_ids = torch.topk(logits, OUT_TOP, dim=-1)
             return (top_values, top_ids, *presents)
 
@@ -749,7 +823,8 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
 
         def forward(self, input_ids, images_seq_mask, image_features, rope_cos, rope_sin, write_index, row,
                     local_mask, remote_mask, *past):
-            text = F.embedding(input_ids, self.core.embed).float()
+            # input_ids: token ids [1, L], or FP16 embeddings [1, L, H] with host embeddings.
+            text = input_ids.float() if self.core.host_embeddings else F.embedding(input_ids, self.core.embed).float()
             slot = (torch.cumsum(images_seq_mask.to(torch.int64), dim=-1) - 1).clamp(min=0)
             image = image_features.index_select(0, slot[0]).unsqueeze(0)
             hidden = torch.where(images_seq_mask.unsqueeze(-1), image, text)
@@ -772,7 +847,7 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             self.core = core
 
         def forward(self, input_ids, rope_cos, rope_sin, write_index, local_mask, remote_mask, *past):
-            hidden = F.embedding(input_ids, self.core.embed).float()
+            hidden = input_ids.float() if self.core.host_embeddings else F.embedding(input_ids, self.core.embed).float()
             batch = input_ids.shape[0]
             heads = self.core.heads
             dim = self.core.layers[0].head_dim
@@ -792,7 +867,11 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
     if not build_llm:
         return vision, None, None
     core = Core().eval()
-    return vision, Prefill(core).eval(), Decode(core).eval()
+    prefill, decode = Prefill(core).eval(), Decode(core).eval()
+    # The module classes above close over `model` / `inner`: drop them so the
+    # caller's `del model` frees the FP32 checkpoint (~13 GB) before tracing.
+    model = inner = None  # noqa: F841
+    return vision, prefill, decode
 
 
 # ---------------------------------------------------------------------------
@@ -835,6 +914,12 @@ def trace_graph(module, args, path: Path, input_names, output_names, dynamic_axe
             )
         model = onnx.load(str(raw), load_external_data=True)
     drop_moe_bias_placeholders(model)
+    # Initializers no node reads (e.g. LinearNBits' tracing-only weight) would
+    # otherwise land in the shared weight file and be uploaded.
+    used = {name for node in model.graph.node for name in node.input}
+    keep = [init for init in model.graph.initializer if init.name in used]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(keep)
     return model
 
 
@@ -851,43 +936,44 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
     from onnx import TensorProto, numpy_helper
     import onnx
 
-    blobs: dict[str, tuple[bytes, Any]] = {}
-    users: dict[str, set[str]] = {}
-    for graph_name, model in models.items():
-        for init in model.graph.initializer:
-            raw = numpy_helper.to_array(init).tobytes()
-            if len(raw) < inline_below:
-                continue
-            known = blobs.get(init.name)
-            if known is not None and known[0] != raw:
-                raise RuntimeError(f"initializer `{init.name}` differs between graphs")
-            blobs[init.name] = (raw, init)
-            users.setdefault(init.name, set()).add(graph_name)
-
+    # Each tensor is written once as it is met and dropped from the graph's
+    # memory; later graphs only compare a digest (the FP16-expert graphs are
+    # several GB each).
     data_path = out / data_name
     offsets: dict[str, tuple[int, int]] = {}
+    digests: dict[str, str] = {}
+    meta: dict[str, tuple[int, list[int]]] = {}
+    users: dict[str, set[str]] = {}
     with data_path.open("wb") as handle:
-        for name in sorted(blobs):
-            raw = blobs[name][0]
-            pad = (-handle.tell()) % 64
-            handle.write(b"\0" * pad)
-            offsets[name] = (handle.tell(), len(raw))
-            handle.write(raw)
-
+        for graph_name, model in models.items():
+            for init in model.graph.initializer:
+                raw = numpy_helper.to_array(init).tobytes()
+                if len(raw) < inline_below:
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()
+                known = digests.get(init.name)
+                if known is not None and known != digest:
+                    raise RuntimeError(f"initializer `{init.name}` differs between graphs")
+                if known is None:
+                    pad = (-handle.tell()) % 64
+                    handle.write(b"\0" * pad)
+                    offsets[init.name] = (handle.tell(), len(raw))
+                    handle.write(raw)
+                    digests[init.name] = digest
+                    meta[init.name] = (init.data_type, [int(d) for d in init.dims])
+                users.setdefault(init.name, set()).add(graph_name)
+                del raw
+                offset, length = offsets[init.name]
+                init.ClearField("raw_data")
+                for field in ("float_data", "int32_data", "int64_data", "double_data", "uint64_data", "string_data"):
+                    init.ClearField(field)
+                del init.external_data[:]
+                init.data_location = TensorProto.EXTERNAL
+                for key, value in (("location", data_name), ("offset", str(offset)), ("length", str(length))):
+                    entry = init.external_data.add()
+                    entry.key = key
+                    entry.value = value
     for graph_name, model in models.items():
-        for init in model.graph.initializer:
-            if init.name not in offsets:
-                continue
-            offset, length = offsets[init.name]
-            init.ClearField("raw_data")
-            for field in ("float_data", "int32_data", "int64_data", "double_data", "uint64_data", "string_data"):
-                init.ClearField(field)
-            del init.external_data[:]
-            init.data_location = TensorProto.EXTERNAL
-            for key, value in (("location", data_name), ("offset", str(offset)), ("length", str(length))):
-                entry = init.external_data.add()
-                entry.key = key
-                entry.value = value
         target = out / graph_name
         target.unlink(missing_ok=True)
         onnx.save_model(model, str(target))
@@ -896,12 +982,12 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
     for name in sorted(offsets):
         if users[name] != set(models):
             continue
-        init = blobs[name][1]
+        data_type, dims = meta[name]
         offset, length = offsets[name]
         shared.append({
             "name": name,
-            "element": ELEMENTS[init.data_type],
-            "shape": [int(d) for d in init.dims],
+            "element": ELEMENTS[data_type],
+            "shape": dims,
             "offset": offset,
             "length": length,
         })
@@ -960,9 +1046,18 @@ def cmd_export(args: argparse.Namespace) -> int:
     vision, prefill, decode = build_modules(
         model,
         args.vision_precision == "fp16",
-        8 if args.expert_precision == "int8" else 16,
+        args.expert_precision,
         build_llm="llm" in args.graphs,
+        lm_head_precision=args.lm_head_precision,
+        host_embeddings=args.embeddings == "host",
     )
+    if "llm" in args.graphs and args.embeddings == "host":
+        table = model.model.embed_tokens.weight.detach().to(torch.float16).contiguous()
+        table.numpy().tofile(out / EMBEDDINGS)
+        args.embeddings_table = {"file": EMBEDDINGS, "rows": int(table.shape[0]), "dim": int(table.shape[1]),
+                                 "element": "f16"}
+    elif "llm" in args.graphs:
+        (out / EMBEDDINGS).unlink(missing_ok=True)
     del model
 
     layers = config.num_hidden_layers
@@ -996,6 +1091,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         prefill_model = trace_graph(
             prefill,
             (
+                torch.zeros(1, seq, config.hidden_size, dtype=torch.float16) if args.embeddings == "host" else
                 torch.tensor([[BOS_TOKEN_ID, PAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID]], dtype=torch.int64),
                 torch.tensor([[False, False, True, True]]),
                 torch.zeros(2, config.hidden_size),
@@ -1028,6 +1124,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         decode_model = trace_graph(
             decode,
             (
+                torch.zeros(batch, 1, config.hidden_size, dtype=torch.float16) if args.embeddings == "host" else
                 torch.tensor([[16], [17]], dtype=torch.int64),
                 torch.ones(batch, 1, head_dim),
                 torch.zeros(batch, 1, head_dim),
@@ -1070,6 +1167,8 @@ def cmd_export(args: argparse.Namespace) -> int:
                 args.expert_precision = old.get("precision", {}).get("routed_experts")
             for key in ("rope_inv_freq", "rope_tok_pairs", "rope_page_mod"):
                 args.rope.setdefault(key, old["runtime"].get(key))
+            if "llm" not in args.graphs and old.get("embeddings"):
+                args.embeddings_table = old["embeddings"]
     elif "llm" not in args.graphs:
         args.expert_precision = None
     for name in TOKENIZER_FILES:
@@ -1090,11 +1189,15 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
             "llm": "fp16-weights-fp32-activations",
             "kv_cache": "fp16",
             "routed_experts": getattr(args, "expert_precision", "fp16"),
+            "lm_head": getattr(args, "lm_head_precision", "fp16"),
             "vision": args.vision_precision,
         },
         "graphs": {"vision": VISION_GRAPH, "prefill": PREFILL_GRAPH, "decode": DECODE_GRAPH},
         # ONNX Runtime custom op library (Linux x86_64, CUDA) the LLM graphs need.
         "custom_ops_library": CUSTOM_OPS,
+        # Host embeddings: `input_ids` of the LLM graphs are FP16 embeddings
+        # [B, L, dim] looked up in this raw row-major table.
+        **({"embeddings": args.embeddings_table} if getattr(args, "embeddings_table", None) else {}),
         "runtime": {
             "image_size": IMAGE_SIZE,
             "image_tokens_per_page": IMAGE_TOKENS,
@@ -1199,6 +1302,12 @@ class OnnxPackage:
         options = ort.SessionOptions()
         options.log_severity_level = 3
         ort.set_default_logger_severity(3)
+        self.embeddings = None
+        if manifest.get("embeddings"):
+            import numpy as np
+
+            table = manifest["embeddings"]
+            self.embeddings = np.fromfile(package / table["file"], dtype=np.float16).reshape(table["rows"], table["dim"])
         library = manifest.get("custom_ops_library")
         if library:
             options.register_custom_ops_library(str(package / library))
@@ -1213,6 +1322,10 @@ class OnnxPackage:
                                                        providers=self.providers)
             print(f"{name} provider:", self.sessions[name].get_providers()[0], flush=True)
         return self.sessions[name]
+
+    def tokens(self, ids):
+        """Token ids as the LLM graphs take them (FP16 embeddings with a host table)."""
+        return ids if self.embeddings is None else self.embeddings[ids]
 
     def image_features(self, pixel_values):
         import numpy as np
@@ -1273,7 +1386,7 @@ class OnnxPackage:
                 local, remote = seq.prefill_masks(c0, c1, capacity, region)
                 cos, sin = rope_cos_sin(self.runtime, [seq.rope_tok[c0:c1]], [seq.rope_page[c0:c1]])
                 values, top = run(prefill, {
-                    "input_ids": np.array([ids[c0:c1]], np.int64),
+                    "input_ids": self.tokens(np.array([ids[c0:c1]], np.int64)),
                     "images_seq_mask": chunk_mask,
                     "image_features": rows_img,
                     "rope_cos": cos,
@@ -1311,7 +1424,7 @@ class OnnxPackage:
                 tokens[r, 0], tok[r, 0], page[r, 0], slots[r] = t, rt, rp, slot
                 local[r, 0], remote[r, 0] = lm, rm
             cos, sin = rope_cos_sin(self.runtime, tok, page)
-            values, top = run(decode, {"input_ids": tokens, "rope_cos": cos, "rope_sin": sin,
+            values, top = run(decode, {"input_ids": self.tokens(tokens), "rope_cos": cos, "rope_sin": sin,
                                        "write_index": slots, "local_mask": local, "remote_mask": remote})
             for r, index in enumerate(active):
                 if index is None:
@@ -1433,8 +1546,14 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--vision-precision", choices=("fp32", "fp16"), default="fp16",
                         help="fp16 keeps normalization layers in fp32")
     export.add_argument("--graphs", nargs="+", choices=("vision", "llm"), default=["vision", "llm"])
-    export.add_argument("--expert-precision", choices=("int8", "fp16"), default="int8",
-                        help="routed MoE experts: int8 halves the LLM weights (QMoE in both graphs)")
+    export.add_argument("--expert-precision", choices=tuple(EXPERT_PRECISIONS), default="int8",
+                        help="routed MoE experts (QMoE): int8 / int4 per output channel, int4-b<N> block-wise "
+                             "along K (block N), or fp16")
+    export.add_argument("--embeddings", choices=("host", "device"), default="host",
+                        help="host: the token embedding table stays in host memory (the graphs take "
+                             "embeddings); device: in the graphs")
+    export.add_argument("--lm-head-precision", choices=tuple(LM_HEAD_PRECISIONS), default="fp16",
+                        help="LM head: fp16, or weight-only int8 (block 128) / int4 (block 32) MatMulNBits")
     export.set_defaults(func=cmd_export)
 
     run = sub.add_parser("run", help="run a package on documents")

@@ -24,6 +24,19 @@ pub struct PackageManifest {
     /// ONNX Runtime custom op library (CUDA) the LLM graphs use.
     #[serde(default)]
     pub custom_ops_library: Option<String>,
+    /// Host embeddings: the LLM graphs' `input_ids` are FP16 embeddings looked
+    /// up in this table (kept in host memory).
+    #[serde(default)]
+    pub embeddings: Option<EmbeddingTable>,
+}
+
+/// A raw row-major FP16 `[rows, dim]` table.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct EmbeddingTable {
+    pub file: String,
+    pub rows: usize,
+    pub dim: usize,
+    pub element: String,
 }
 
 /// Weights the prefill and decode graphs both reference: uploaded once and
@@ -95,6 +108,7 @@ pub struct UnlimitedOcrArtifacts {
     pub decode: PathBuf,
     pub tokenizer: PathBuf,
     pub custom_ops: Option<PathBuf>,
+    pub embeddings: Option<PathBuf>,
     pub manifest: PackageManifest,
 }
 
@@ -141,6 +155,19 @@ impl UnlimitedOcrArtifacts {
             .device_shared_initializers
             .as_ref()
             .map(|shared| root.join(&shared.data_file));
+        let embeddings = manifest
+            .embeddings
+            .as_ref()
+            .map(|table| root.join(&table.file));
+        if let Some(table) = &manifest.embeddings {
+            if table.element != "f16" || table.dim != manifest.runtime.hidden_size {
+                return Err(InfraError::Adapter(format!(
+                    "{}: embeddings must be f16 [rows, {}]",
+                    manifest_path.display(),
+                    manifest.runtime.hidden_size
+                )));
+            }
+        }
         let custom_ops = manifest
             .custom_ops_library
             .as_ref()
@@ -159,6 +186,7 @@ impl UnlimitedOcrArtifacts {
             .into_iter()
             .chain(shared_data.as_ref())
             .chain(custom_ops.as_ref())
+            .chain(embeddings.as_ref())
         {
             if !path.is_file() {
                 return Err(missing(
@@ -173,6 +201,7 @@ impl UnlimitedOcrArtifacts {
             decode,
             tokenizer,
             custom_ops,
+            embeddings,
             manifest,
         })
     }

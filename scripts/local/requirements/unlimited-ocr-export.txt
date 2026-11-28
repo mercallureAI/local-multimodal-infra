@@ -18,3 +18,4 @@ einops==0.8.2
 addict==2.4.0
 easydict==1.13
 matplotlib
+rapidfuzz

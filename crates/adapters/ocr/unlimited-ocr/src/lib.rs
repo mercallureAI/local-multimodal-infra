@@ -116,6 +116,9 @@ pub struct UnlimitedOcrAdapter {
     tokenizer: Tokenizer,
     /// Token ids of the instruction after the page images.
     instruction: Vec<u32>,
+    /// Host embedding table `[rows, hidden]` when the package keeps it out of
+    /// the graphs (they then take embeddings instead of token ids).
+    embeddings: Option<Vec<half::f16>>,
     settings: Settings,
     /// For the decode sessions loaded later (bucket shapes, CUDA graphs).
     backend: OrtBackend,
@@ -177,10 +180,36 @@ impl UnlimitedOcrAdapter {
             .get_ids()
             .to_vec();
         let settings = settings(spec, runtime)?;
+        let embeddings = match (&artifacts.embeddings, &artifacts.manifest.embeddings) {
+            (Some(path), Some(table)) => {
+                let bytes =
+                    std::fs::read(path).map_err(|e| InfraError::io(Some(path.clone()), e))?;
+                if bytes.len() != table.rows * table.dim * 2 {
+                    return Err(InfraError::Adapter(format!(
+                        "{} holds {} bytes, expected {} x {} f16",
+                        path.display(),
+                        bytes.len(),
+                        table.rows,
+                        table.dim
+                    )));
+                }
+                Some(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            _ => None,
+        };
 
         // int8 experts are CUTLASS-prepacked: only the CUDA `QMoE` kernel reads
         // them, so such a package never falls back to CPU.
-        let int8_experts = artifacts.manifest.precision.routed_experts.as_deref() == Some("int8");
+        // int8 / int4 experts (any precision but fp16).
+        let int8_experts = !matches!(
+            artifacts.manifest.precision.routed_experts.as_deref(),
+            None | Some("fp16")
+        );
         let mut selection = ProviderSelection::from_strings(&spec.runtime.provider_order);
         if int8_experts {
             selection
@@ -249,6 +278,7 @@ impl UnlimitedOcrAdapter {
             artifacts,
             tokenizer,
             instruction,
+            embeddings,
             settings,
             backend,
             cache: None,
@@ -545,17 +575,14 @@ impl UnlimitedOcrAdapter {
                 );
             }
             let i64s = |values: Vec<i64>| OrtTensorData::I64(values);
+            let (ids_shape, ids_data) = token_input(
+                self.embeddings.as_deref(),
+                hidden,
+                &sequence.ids[start..end],
+                vec![1, len],
+            );
             let inputs = vec![
-                tensor(
-                    "input_ids",
-                    vec![1, len],
-                    i64s(
-                        sequence.ids[start..end]
-                            .iter()
-                            .map(|&id| i64::from(id))
-                            .collect(),
-                    ),
-                ),
+                tensor("input_ids", ids_shape, ids_data),
                 tensor("images_seq_mask", vec![1, len], OrtTensorData::Bool(mask)),
                 tensor(
                     "image_features",
@@ -634,7 +661,14 @@ impl UnlimitedOcrAdapter {
         }
         let outputs = match &mut cache.decode {
             DecodeBinding::Graph { binding, graph_id } => {
-                binding.write("input_ids", &OrtTensorData::I64(tokens))?;
+                let ids = tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
+                let (_, data) = token_input(
+                    self.embeddings.as_deref(),
+                    runtime.hidden_size,
+                    &ids,
+                    vec![rows, 1],
+                );
+                binding.write("input_ids", &data)?;
                 binding.write("rope_cos", &OrtTensorData::F32(cos))?;
                 binding.write("rope_sin", &OrtTensorData::F32(sin))?;
                 binding.write("write_index", &OrtTensorData::I64(slots))?;
@@ -650,7 +684,16 @@ impl UnlimitedOcrAdapter {
             }
             DecodeBinding::Dynamic(binding) => {
                 let inputs = vec![
-                    tensor("input_ids", vec![rows, 1], OrtTensorData::I64(tokens)),
+                    {
+                        let ids = tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
+                        let (shape, data) = token_input(
+                            self.embeddings.as_deref(),
+                            runtime.hidden_size,
+                            &ids,
+                            vec![rows, 1],
+                        );
+                        tensor("input_ids", shape, data)
+                    },
                     tensor("rope_cos", vec![rows, 1, dim], OrtTensorData::F32(cos)),
                     tensor("rope_sin", vec![rows, 1, dim], OrtTensorData::F32(sin)),
                     tensor("write_index", vec![rows], OrtTensorData::I64(slots)),
@@ -723,11 +766,19 @@ impl UnlimitedOcrAdapter {
         let started = Instant::now();
         let decode = if self.settings.cuda_graph {
             let nblk = (capacity - runtime.ring) / runtime.block_size;
+            let host_embeddings = self.embeddings.is_some();
             let decoder = self.graph_decoder(rows, capacity, nblk)?;
             decoder.graph_id += 1;
             let graph_id = decoder.graph_id;
             let fixed_inputs = [
-                FixedTensorSpec::new("input_ids", TensorElement::I64, &[rows, 1]),
+                match host_embeddings {
+                    true => FixedTensorSpec::new(
+                        "input_ids",
+                        TensorElement::F16,
+                        &[rows, 1, runtime.hidden_size],
+                    ),
+                    false => FixedTensorSpec::new("input_ids", TensorElement::I64, &[rows, 1]),
+                },
                 FixedTensorSpec::new("rope_cos", TensorElement::F32, &[rows, 1, runtime.head_dim]),
                 FixedTensorSpec::new("rope_sin", TensorElement::F32, &[rows, 1, runtime.head_dim]),
                 FixedTensorSpec::new("write_index", TensorElement::I64, &[rows]),
@@ -871,6 +922,31 @@ fn choose(sequence: &mut Sequence, ids: &[i64]) -> u32 {
         tracing::warn!("every top logit of an OCR row is banned; taking the best one");
         ids[0] as u32
     })
+}
+
+/// The LLM graphs' `input_ids` for `ids` laid out as `shape`: the ids, or with a
+/// host table their FP16 embeddings (`shape` + `[hidden]`).
+fn token_input(
+    embeddings: Option<&[half::f16]>,
+    hidden: usize,
+    ids: &[u32],
+    mut shape: Vec<usize>,
+) -> (Vec<usize>, OrtTensorData) {
+    match embeddings {
+        None => (
+            shape,
+            OrtTensorData::I64(ids.iter().map(|&id| i64::from(id)).collect()),
+        ),
+        Some(table) => {
+            let mut data = Vec::with_capacity(ids.len() * hidden);
+            for &id in ids {
+                let row = id as usize * hidden;
+                data.extend_from_slice(&table[row..row + hidden]);
+            }
+            shape.push(hidden);
+            (shape, OrtTensorData::F16(data))
+        }
+    }
 }
 
 fn tensor(name: &str, shape: Vec<usize>, data: OrtTensorData) -> OrtTensorInput {
