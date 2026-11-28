@@ -12,9 +12,9 @@ The package read by ``crates/adapters/ocr/unlimited-ocr`` has three graphs:
 
 Cache. Every layer reads ``past.{l}.{key,value}`` ``[B,10,C,128]`` (FP16)
 and ``past.{l}.router`` ``[B,1,C,128]`` (FP32) and writes ``present.*`` of the same
-shape: the step's keys / values / router keys are written with ``ScatterND``
-at ``(row, head, write_index)``, so the runtime binds past and present to one
-device buffer shared by both graphs. ``C = R + 128``: slots ``[0, R)`` hold
+shape: prefill writes its row with ``ScatterND`` at ``(row, head, write_index)``,
+decode every row's ``write_index`` with ``ScatterElements``, so the runtime binds
+past and present to one device buffer shared by both graphs. ``C = R + 128``: slots ``[0, R)`` hold
 the positions ``[0, R)`` of each row (its prompt, rounded up to a 32-token
 block, and the first generated tokens that fall in that block), slots
 ``[R, R+128)`` a ring of the last 128 generated positions. ``R`` is a multiple
@@ -29,16 +29,21 @@ builds both masks, upstream's Page Gate). Block summaries are the
 scores them with its own query, keeps the top 16, runs 1.5-entmax over them
 and reads the first 12 candidates with a ``log(prior)`` bias (mean-centered),
 which is upstream's inference router (vLLM ``unlimited_page2d_dash``). Both the
-attention and the router use the page-2D RoPE: ``rope_tok`` (position inside
-the page bucket) and ``rope_page`` (the page, folded mod 2), computed by the
-runtime.
+attention and the router use the page-2D RoPE: the runtime passes
+``rope_cos`` / ``rope_sin`` ``[B, L, 128]`` of the angles (position inside the
+page bucket and the page folded mod 2, times the manifest's ``rope_inv_freq``).
 
 Outputs: ``top_values`` / ``top_ids`` ``[B,32]``, the 32 best logits of the
 last position of each row (greedy decoding with the no-repeat-ngram ban and
 the page-count guard needs no more).
 
-Precision: LLM linear weights FP16 (FP16 GEMMs), residual stream, norms,
-router and attention FP32, KV cache FP16. Routed experts int8 (symmetric per
+The router of every layer is one custom op, ``local.uocr::RouterMask``
+(``crates/adapters/ocr/unlimited-ocr/cuda/uocr_ops.cu``, built into the package
+as ``libuocr_ops.so`` by ``scripts/local/uocr_ops_build.py``): its ~55 ONNX ops
+per layer and step were most of the decode time.
+
+Precision: LLM linear weights FP16 (FP16 GEMMs with FP32 accumulation), residual
+stream, norms, router and softmax FP32, KV cache FP16. Routed experts int8 (symmetric per
 output channel, CUTLASS-prepacked by ONNX Runtime's quantizer) through
 ``com.microsoft.QMoE``; ``--expert-precision fp16`` keeps them FP16.
 
@@ -79,6 +84,7 @@ VISION_GRAPH = "unlimited_ocr_vision.onnx"
 PREFILL_GRAPH = "unlimited_ocr_prefill.onnx"
 DECODE_GRAPH = "unlimited_ocr_decode.onnx"
 LLM_DATA = "unlimited_ocr_llm.data"
+CUSTOM_OPS = "libuocr_ops.so"
 IMAGE_SIZE = 1024
 GRID = 16  # 1024 / 16 (SAM patch) / 4 (downsample)
 IMAGE_TOKENS = (GRID + 1) * GRID + 1
@@ -517,6 +523,40 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
         def symbolic(g, data, indices, updates):
             return g.op("ScatterND", data, indices, updates)
 
+    class RouterMask(torch.autograd.Function):
+        """``local.uocr::RouterMask`` (libuocr_ops.so) in the graph; the reference
+        router (scripts/local/uocr_ops_check.reference) when traced."""
+
+        @staticmethod
+        def forward(ctx, rq, keys, cls_q, remote_mask, local_mask, z_scale, floor, sigma):
+            from .uocr_ops_check import reference
+
+            batch, seq, dim = rq.shape
+            nblk = (keys.shape[1] - RING) // BLOCK
+            mask = reference(rq, keys, cls_q.view(-1), remote_mask, local_mask, z_scale, floor, sigma)
+            return mask.half(), torch.zeros(batch, nblk, dim)
+
+        @staticmethod
+        def symbolic(g, rq, keys, cls_q, remote_mask, local_mask, z_scale, floor, sigma):
+            return g.op("local.uocr::RouterMask", rq, keys, cls_q, remote_mask, local_mask, outputs=2,
+                        ring_i=RING, block_i=BLOCK, top_m_i=TOP_M, top_k_i=TOP_K,
+                        z_scale_f=z_scale, floor_f=floor, sigma_f=sigma)
+
+    class QkvRope(torch.autograd.Function):
+        """``local.uocr::QkvRope`` (libuocr_ops.so) in the graph; the reference
+        (scripts/local/uocr_ops_check.qkv_rope_reference) when traced."""
+
+        @staticmethod
+        def forward(ctx, proj, cos, sin, norm_w, heads, eps, q_scale):
+            from .uocr_ops_check import qkv_rope_reference
+
+            return qkv_rope_reference(proj, cos, sin, norm_w, heads, eps, q_scale)
+
+        @staticmethod
+        def symbolic(g, proj, cos, sin, norm_w, heads, eps, q_scale):
+            return g.op("local.uocr::QkvRope", proj, cos, sin, norm_w, outputs=5,
+                        heads_i=heads, eps_f=eps, q_scale_f=q_scale)
+
     def half(weight):
         return nn.Parameter(weight.detach().to(torch.float16).clone(), requires_grad=False)
 
@@ -549,21 +589,6 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
     def rotate_half(x):
         half_dim = x.shape[-1] // 2
         return torch.cat((-x[..., half_dim:], x[..., :half_dim]), dim=-1)
-
-    def entmax15_sorted(xv):
-        """1.5-entmax of rows already sorted in descending order (upstream
-        ``entmax15``; the sort is TopK's)."""
-        x = (xv - xv[..., :1]) / 2
-        m = x.shape[-1]
-        rho = torch.arange(1, m + 1, dtype=x.dtype)
-        mean = x.cumsum(-1) / rho
-        mean_sq = (x * x).cumsum(-1) / rho
-        ss = rho * (mean_sq - mean * mean)
-        delta = (1 - ss) / rho
-        tau = mean - torch.sqrt(torch.clamp(delta, min=0.0))
-        support = (tau <= x).to(torch.int64).sum(-1, keepdim=True).clamp(min=1)
-        tau_star = tau.gather(-1, support - 1)
-        return torch.clamp(x - tau_star, min=0.0) ** 2
 
     class Mlp(nn.Module):
         """SwiGLU FFN with FP16 GEMMs; the gate product is formed in FP32."""
@@ -622,6 +647,10 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             return self.mlp(x.half())
 
     class Layer(nn.Module):
+        """One decoder layer. The step's heads come from one projection, in the
+        order q (10), router q, k (10), router k, v (10); RoPE runs on the first
+        22 at once."""
+
         def __init__(self, layer, index):
             super().__init__()
             attn = layer.self_attn
@@ -629,87 +658,61 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             self.eps = layer.input_layernorm.variance_epsilon
             self.input_norm = full(layer.input_layernorm.weight)
             self.post_norm = full(layer.post_attention_layernorm.weight)
-            self.q = half_t(attn.q_proj.weight)
-            self.k = half_t(attn.k_proj.weight)
-            self.v = half_t(attn.v_proj.weight)
-            self.o = half_t(attn.o_proj.weight)
             self.heads = config.num_attention_heads
             self.head_dim = attn.head_dim
-            assert self.heads == config.num_key_value_heads, "the export assumes MHA (no KV-head grouping)"
-            # Router (DashAttention): single-head index projections with
-            # Gemma RMSNorm (scale 1 + weight) and the learned block-summary query.
-            self.rq = half_t(router.q_proj.weight)
-            self.rk = half_t(router.k_proj.weight)
-            self.rq_norm = full(1.0 + router.q_norm.weight.detach().float())
-            self.rk_norm = full(1.0 + router.k_norm.weight.detach().float())
-            self.r_eps = router.q_norm.eps
-            self.head_cls = full(router.head_cls)
             self.index_dim = router.index_dim
-            self.idx_scale = settings["idx_scale"][index]
+            assert self.heads == config.num_key_value_heads, "the export assumes MHA (no KV-head grouping)"
+            assert self.index_dim == self.head_dim, "router heads share the attention RoPE"
+            h = self.heads
+            self.qkv = half_t(torch.cat([attn.q_proj.weight, router.q_proj.weight, attn.k_proj.weight,
+                                         router.k_proj.weight, attn.v_proj.weight], dim=0))
+            self.o = half_t(attn.o_proj.weight)
+            # Gemma RMSNorm scales (1 + weight) of the router q and k heads.
+            self.norm_w = full(torch.stack([1.0 + router.q_norm.weight.detach().float(),
+                                            1.0 + router.k_norm.weight.detach().float()]))
+            self.r_eps = float(router.q_norm.eps)
+            # Block summary query (head_cls / sqrt(d)) and the router's score scale.
+            inv = 1.0 / math.sqrt(self.index_dim)
+            self.cls_q = full((router.head_cls.detach().float() * inv).view(-1, 1))
+            self.z_scale = inv * settings["idx_scale"][index]
+            self.q_scale = 1.0 / math.sqrt(self.head_dim)
             self.floor = settings["floor"][index]
             self.sigma = settings["sigma"]
             self.mlp = Moe(layer.mlp) if hasattr(layer.mlp, "experts") else DenseMlp(layer.mlp)
 
-        def norm_router(self, x, weight):
-            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.r_eps)
-            return (x.clamp(-ACT_CLAMP, ACT_CLAMP) * weight).clamp(-ACT_CLAMP, ACT_CLAMP)
-
         def forward(self, hidden, cos, sin, kv_index, router_index, rows, local_mask, remote_mask,
                     past_key, past_value, past_router):
             batch, seq = hidden.shape[0], hidden.shape[1]
+            h = self.heads
             x16 = rms(hidden, self.input_norm, self.eps).half()
-
-            def heads(weight):
-                return linear16(x16, weight).float().view(batch, seq, self.heads, self.head_dim).transpose(1, 2)
-
-            q, k, v = heads(self.q), heads(self.k), heads(self.v)
-            q = q * cos + rotate_half(q) * sin
-            k = k * cos + rotate_half(k) * sin
-            # Router query / key of the step's tokens, same RoPE.
-            rq = self.norm_router(linear16(x16, self.rq).float(), self.rq_norm).unsqueeze(1)
-            rk = self.norm_router(linear16(x16, self.rk).float(), self.rk_norm).unsqueeze(1)
-            rq = (rq * cos + rotate_half(rq) * sin)[:, 0]          # [B, L, d]
-            rk = rk * cos + rotate_half(rk) * sin                   # [B, 1, L, d]
+            p16 = linear16(x16, self.qkv).view(batch, seq, 3 * h + 2, self.head_dim)
+            # q, k, v [B, H, L, D] FP16 (q pre-scaled), router q [B, L, d] and k [B, 1, L, d].
+            q, k, v, rq, rk = QkvRope.apply(p16, cos, sin, self.norm_w, h, self.r_eps, self.q_scale)
 
             # Write the step into the cache (in place), then read the rows used.
-            key = ScatterRows.apply(past_key, kv_index, k.half())
-            value = ScatterRows.apply(past_value, kv_index, v.half())
-            router_keys = ScatterRows.apply(past_router, router_index, rk)
+            if rows is None:  # decode: every row writes its slot (ScatterElements on the slot axis)
+                key = past_key.scatter(2, kv_index, k)
+                value = past_value.scatter(2, kv_index, v)
+                router_keys = past_router.scatter(2, router_index, rk)
+            else:  # prefill: row `rows` (ScatterND at (row, head, slot))
+                key = ScatterRows.apply(past_key, kv_index, k)
+                value = ScatterRows.apply(past_value, kv_index, v)
+                router_keys = ScatterRows.apply(past_router, router_index, rk)
             if rows is None:  # decode: every row
-                key_rows, value_rows, router_rows = key.float(), value.float(), router_keys[:, 0]
+                key_rows, value_rows, router_rows = key, value, router_keys[:, 0]
             else:  # prefill: its row
-                key_rows = key.index_select(0, rows).float()       # [1, H, C, D]
-                value_rows = value.index_select(0, rows).float()
+                key_rows = key.index_select(0, rows)                # [1, H, C, D]
+                value_rows = value.index_select(0, rows)
                 router_rows = router_keys.index_select(0, rows)[:, 0]  # [1, C, d]
 
-            # Block summaries over the block region [0, R), R = C - ring.
-            capacity = key_rows.shape[2]
-            region = router_rows[:, : capacity - RING]
-            nblk = region.shape[1] // BLOCK
-            blocks = region.reshape(batch, nblk, BLOCK, self.index_dim)
-            inv = 1.0 / math.sqrt(self.index_dim)
-            aw = ((blocks * self.head_cls).sum(-1) * inv).clamp(-ACT_CLAMP, ACT_CLAMP)
-            w = aw.softmax(dim=-1)
-            k_bar = (w.unsqueeze(-1) * blocks).sum(2)               # [B, nblk, d]
-            z = (torch.matmul(rq, k_bar.transpose(1, 2)) * inv).clamp(-ACT_CLAMP, ACT_CLAMP)  # [B, L, nblk]
-            x = torch.where(remote_mask, z * self.idx_scale, torch.full_like(z, ENTMAX_NEG))
-            xv, xi = torch.topk(x, TOP_M, dim=-1)
-            prior = entmax15_sorted(xv)[..., :TOP_K]
-            xi = xi[..., :TOP_K]
-            valid = remote_mask.gather(-1, xi)
-            logp = torch.log(prior.clamp(min=self.floor))
-            count = valid.to(torch.float32).sum(-1, keepdim=True).clamp(min=1.0)
-            mu = torch.where(valid, logp, torch.zeros_like(logp)).sum(-1, keepdim=True) / count
-            bias = torch.where(valid, (logp - mu) / self.sigma, torch.full_like(logp, MASK_NEG))
-            block_bias = torch.full_like(z, MASK_NEG).scatter(-1, xi, bias)     # [B, L, nblk]
-            slot_bias = block_bias.unsqueeze(-1).expand(batch, seq, nblk, BLOCK).reshape(batch, seq, nblk * BLOCK)
-            slot_bias = torch.cat([slot_bias, torch.full_like(slot_bias[..., :RING], MASK_NEG)], dim=-1)
-            mask = torch.where(local_mask, torch.zeros_like(slot_bias), slot_bias).unsqueeze(1)  # [B, 1, L, C]
+            # SR-SWA read set and bias of every query, as an additive mask [B, 1, L, C].
+            mask, _ = RouterMask.apply(rq, router_rows, self.cls_q.view(-1), remote_mask, local_mask,
+                                       self.z_scale, self.floor, self.sigma)
 
-            scores = torch.matmul(q, key_rows.transpose(2, 3)) / math.sqrt(self.head_dim) + mask
-            probs = scores.softmax(dim=-1)
-            out = torch.matmul(probs, value_rows).transpose(1, 2).reshape(batch, seq, self.heads * self.head_dim)
-            hidden = hidden + linear16(out.half(), self.o).float()
+            # FP16 GEMMs (FP32 accumulation) and FP16 masked softmax (BiasSoftmax).
+            probs = (torch.matmul(q, key_rows.transpose(2, 3)) + mask).softmax(dim=-1)
+            out = torch.matmul(probs, value_rows).transpose(1, 2).reshape(batch, seq, h * self.head_dim)
+            hidden = hidden + linear16(out, self.o).float()
             hidden = hidden + self.mlp(rms(hidden, self.post_norm, self.eps))
             return hidden, key, value, router_keys
 
@@ -718,10 +721,6 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
 
         def __init__(self):
             super().__init__()
-            rope = inner.layers[0].self_attn.rotary_emb_2d_main
-            self.register_buffer("inv_tok", rope.inv_tok.detach().float().clone())
-            self.register_buffer("inv_page", rope.inv_page.detach().float().clone())
-            self.page_mod = int(rope.page_mod)
             self.embed = half(inner.embed_tokens.weight)
             self.layers = nn.ModuleList([Layer(layer, i) for i, layer in enumerate(inner.layers)])
             self.norm = full(inner.norm.weight)
@@ -729,12 +728,8 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             self.lm_head = half_t(model.lm_head.weight)
             self.heads = config.num_attention_heads
 
-        def run(self, hidden, rope_tok, rope_page, kv_index, router_index, rows, local_mask, remote_mask, past):
-            page = torch.remainder(rope_page, self.page_mod).float()
-            ang = torch.cat((rope_tok.float().unsqueeze(-1) * self.inv_tok,
-                             page.unsqueeze(-1) * self.inv_page), dim=-1)
-            emb = torch.cat((ang, ang), dim=-1).unsqueeze(1)        # [B, 1, L, 128]
-            cos, sin = emb.cos(), emb.sin()
+        def run(self, hidden, rope_cos, rope_sin, kv_index, router_index, rows, local_mask, remote_mask, past):
+            cos, sin = rope_cos, rope_sin                            # [B, L, D]
             presents = []
             for i, layer in enumerate(self.layers):
                 hidden, key, value, router = layer(hidden, cos, sin, kv_index, router_index, rows, local_mask,
@@ -752,7 +747,7 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             super().__init__()
             self.core = core
 
-        def forward(self, input_ids, images_seq_mask, image_features, rope_tok, rope_page, write_index, row,
+        def forward(self, input_ids, images_seq_mask, image_features, rope_cos, rope_sin, write_index, row,
                     local_mask, remote_mask, *past):
             text = F.embedding(input_ids, self.core.embed).float()
             slot = (torch.cumsum(images_seq_mask.to(torch.int64), dim=-1) - 1).clamp(min=0)
@@ -766,7 +761,7 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             s = write_index.view(1, seq).expand(heads, seq)
             kv_index = torch.stack([r, h, s], dim=-1)
             router_index = torch.stack([r[:1], torch.zeros_like(s[:1]), s[:1]], dim=-1)
-            return self.core.run(hidden, rope_tok, rope_page, kv_index.unsqueeze(0), router_index.unsqueeze(0),
+            return self.core.run(hidden, rope_cos, rope_sin, kv_index.unsqueeze(0), router_index.unsqueeze(0),
                                  row.view(1), local_mask, remote_mask, past)
 
     class Decode(nn.Module):
@@ -776,16 +771,16 @@ def build_modules(model, vision_fp16: bool, expert_bits: int = 16, build_llm: bo
             super().__init__()
             self.core = core
 
-        def forward(self, input_ids, rope_tok, rope_page, write_index, local_mask, remote_mask, *past):
+        def forward(self, input_ids, rope_cos, rope_sin, write_index, local_mask, remote_mask, *past):
             hidden = F.embedding(input_ids, self.core.embed).float()
             batch = input_ids.shape[0]
             heads = self.core.heads
-            b = torch.arange(batch, dtype=torch.int64).view(batch, 1).expand(batch, heads)
-            h = torch.arange(heads, dtype=torch.int64).view(1, heads).expand(batch, heads)
-            s = write_index.view(batch, 1).expand(batch, heads)
-            kv_index = torch.stack([b, h, s], dim=-1).unsqueeze(2)           # [B, H, 1, 3]
-            router_index = torch.stack([b[:, :1], torch.zeros_like(s[:, :1]), s[:, :1]], dim=-1).unsqueeze(2)
-            return self.core.run(hidden, rope_tok, rope_page, kv_index, router_index, None, local_mask,
+            dim = self.core.layers[0].head_dim
+            # Each row's slot, for ScatterElements along the cache's slot axis.
+            slot = write_index.view(batch, 1, 1, 1)
+            kv_index = slot.expand(batch, heads, 1, dim)
+            router_index = slot.expand(batch, 1, 1, self.core.layers[0].index_dim)
+            return self.core.run(hidden, rope_cos, rope_sin, kv_index, router_index, None, local_mask,
                                  remote_mask, past)
 
     vision = Vision().eval()
@@ -835,7 +830,7 @@ def trace_graph(module, args, path: Path, input_names, output_names, dynamic_axe
                 dynamic_axes=dynamic_axes,
                 opset_version=OPSET,
                 do_constant_folding=True,
-                custom_opsets={"com.microsoft": 1},
+                custom_opsets={"com.microsoft": 1, "local.uocr": 1},
                 dynamo=False,
             )
         model = onnx.load(str(raw), load_external_data=True)
@@ -956,6 +951,12 @@ def cmd_export(args: argparse.Namespace) -> int:
     model, _ = load_upstream(source)
     config = model.config
     head_dim = model.model.layers[0].self_attn.head_dim
+    rope = model.model.layers[0].self_attn.rotary_emb_2d_main
+    args.rope = {
+        "rope_inv_freq": [float(f) for f in torch.cat([rope.inv_tok, rope.inv_page]).float().tolist()],
+        "rope_tok_pairs": int(rope.n_tok),
+        "rope_page_mod": int(rope.page_mod),
+    }
     vision, prefill, decode = build_modules(
         model,
         args.vision_precision == "fp16",
@@ -998,8 +999,8 @@ def cmd_export(args: argparse.Namespace) -> int:
                 torch.tensor([[BOS_TOKEN_ID, PAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID]], dtype=torch.int64),
                 torch.tensor([[False, False, True, True]]),
                 torch.zeros(2, config.hidden_size),
-                torch.arange(seq, dtype=torch.int64).unsqueeze(0),
-                torch.tensor([[0, 1, 1, 1]], dtype=torch.int64),
+                torch.ones(1, seq, head_dim),
+                torch.zeros(1, seq, head_dim),
                 torch.arange(seq, dtype=torch.int64),
                 torch.tensor(1, dtype=torch.int64),
                 torch.ones(1, seq, capacity, dtype=torch.bool),
@@ -1007,15 +1008,15 @@ def cmd_export(args: argparse.Namespace) -> int:
                 *past,
             ),
             out / PREFILL_GRAPH,
-            ["input_ids", "images_seq_mask", "image_features", "rope_tok", "rope_page", "write_index", "row",
+            ["input_ids", "images_seq_mask", "image_features", "rope_cos", "rope_sin", "write_index", "row",
              "local_mask", "remote_mask", *past_names],
             ["top_values", "top_ids", *present_names],
             {
                 "input_ids": {1: "sequence"},
                 "images_seq_mask": {1: "sequence"},
                 "image_features": {0: "image_tokens"},
-                "rope_tok": {1: "sequence"},
-                "rope_page": {1: "sequence"},
+                "rope_cos": {1: "sequence"},
+                "rope_sin": {1: "sequence"},
                 "write_index": {0: "sequence"},
                 "local_mask": {1: "sequence", 2: "capacity"},
                 "remote_mask": {1: "sequence", 2: "blocks"},
@@ -1028,29 +1029,34 @@ def cmd_export(args: argparse.Namespace) -> int:
             decode,
             (
                 torch.tensor([[16], [17]], dtype=torch.int64),
-                torch.tensor([[seq], [seq]], dtype=torch.int64),
-                torch.tensor([[1], [1]], dtype=torch.int64),
+                torch.ones(batch, 1, head_dim),
+                torch.zeros(batch, 1, head_dim),
                 torch.tensor([seq, seq], dtype=torch.int64),
                 torch.ones(batch, 1, capacity, dtype=torch.bool),
                 torch.zeros(batch, 1, nblk, dtype=torch.bool),
                 *past,
             ),
             out / DECODE_GRAPH,
-            ["input_ids", "rope_tok", "rope_page", "write_index", "local_mask", "remote_mask", *past_names],
+            ["input_ids", "rope_cos", "rope_sin", "write_index", "local_mask", "remote_mask", *past_names],
             ["top_values", "top_ids", *present_names],
             {
                 "input_ids": {0: "batch"},
-                "rope_tok": {0: "batch"},
-                "rope_page": {0: "batch"},
+                "rope_cos": {0: "batch"},
+                "rope_sin": {0: "batch"},
                 "write_index": {0: "batch"},
                 "local_mask": {0: "batch", 2: "capacity"},
                 "remote_mask": {0: "batch", 2: "blocks"},
                 **cache_axes,
-                **out_axes,
+                "top_values": {0: "batch"},
+                "top_ids": {0: "batch"},
             },
         )
         print("writing shared weights", flush=True)
         shared = save_with_shared_weights({PREFILL_GRAPH: prefill_model, DECODE_GRAPH: decode_model}, out, LLM_DATA)
+        print("building the custom op library", flush=True)
+        from .uocr_ops_build import build as build_custom_ops
+
+        build_custom_ops(out / CUSTOM_OPS)
 
     previous = out / "manifest.json"
     if previous.is_file():
@@ -1062,6 +1068,8 @@ def cmd_export(args: argparse.Namespace) -> int:
                 args.vision_precision = old.get("precision", {}).get("vision", args.vision_precision)
             if "llm" not in args.graphs:
                 args.expert_precision = old.get("precision", {}).get("routed_experts")
+            for key in ("rope_inv_freq", "rope_tok_pairs", "rope_page_mod"):
+                args.rope.setdefault(key, old["runtime"].get(key))
     elif "llm" not in args.graphs:
         args.expert_precision = None
     for name in TOKENIZER_FILES:
@@ -1085,6 +1093,8 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
             "vision": args.vision_precision,
         },
         "graphs": {"vision": VISION_GRAPH, "prefill": PREFILL_GRAPH, "decode": DECODE_GRAPH},
+        # ONNX Runtime custom op library (Linux x86_64, CUDA) the LLM graphs need.
+        "custom_ops_library": CUSTOM_OPS,
         "runtime": {
             "image_size": IMAGE_SIZE,
             "image_tokens_per_page": IMAGE_TOKENS,
@@ -1108,6 +1118,9 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
             "ngram_window_page": NGRAM_WINDOW_PAGE,
             "ngram_window_document": NGRAM_WINDOW_DOCUMENT,
             "max_page_tokens": MAX_PAGE_TOKENS,
+            # Page-2D RoPE: angle j = tok * f[j] for j < rope_tok_pairs, else
+            # (page mod rope_page_mod) * f[j]; cos/sin of [angles, angles].
+            **getattr(args, "rope", {}),
         },
         "device_shared_initializers": {
             "graphs": [PREFILL_GRAPH, DECODE_GRAPH],
@@ -1154,6 +1167,20 @@ def preprocess(image_path: Path):
     return array.transpose(2, 0, 1).copy()[None]
 
 
+def rope_cos_sin(runtime: dict, tok, page):
+    """``[..., 128]`` cos and sin of the page-2D RoPE angles (float32, as the
+    upstream module computes them)."""
+    import numpy as np
+
+    freq = np.array(runtime["rope_inv_freq"], np.float32)
+    n_tok = runtime["rope_tok_pairs"]
+    tok = np.asarray(tok, np.float32)[..., None]
+    page = (np.asarray(page, np.int64) % runtime["rope_page_mod"]).astype(np.float32)[..., None]
+    ang = np.concatenate([tok * freq[:n_tok], page * freq[n_tok:]], axis=-1)
+    ang = np.concatenate([ang, ang], axis=-1)
+    return np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
+
+
 class OnnxPackage:
     """Runs a package the way the Rust runtime does (parity and debugging)."""
 
@@ -1172,6 +1199,9 @@ class OnnxPackage:
         options = ort.SessionOptions()
         options.log_severity_level = 3
         ort.set_default_logger_severity(3)
+        library = manifest.get("custom_ops_library")
+        if library:
+            options.register_custom_ops_library(str(package / library))
         self.options = options
         self.sessions: dict[str, Any] = {}
 
@@ -1241,12 +1271,13 @@ class OnnxPackage:
                 rows_img = flat[image_cursor:image_cursor + n_img] if n_img else np.zeros((1, flat.shape[1]), np.float32)
                 image_cursor += n_img
                 local, remote = seq.prefill_masks(c0, c1, capacity, region)
+                cos, sin = rope_cos_sin(self.runtime, [seq.rope_tok[c0:c1]], [seq.rope_page[c0:c1]])
                 values, top = run(prefill, {
                     "input_ids": np.array([ids[c0:c1]], np.int64),
                     "images_seq_mask": chunk_mask,
                     "image_features": rows_img,
-                    "rope_tok": np.array([seq.rope_tok[c0:c1]], np.int64),
-                    "rope_page": np.array([seq.rope_page[c0:c1]], np.int64),
+                    "rope_cos": cos,
+                    "rope_sin": sin,
                     "write_index": np.arange(c0, c1, dtype=np.int64),
                     "row": np.array(row, np.int64),
                     "local_mask": local[None],
@@ -1279,7 +1310,8 @@ class OnnxPackage:
                 t, rt, rp, slot, lm, rm = seqs[index].decode_inputs(capacity, region)
                 tokens[r, 0], tok[r, 0], page[r, 0], slots[r] = t, rt, rp, slot
                 local[r, 0], remote[r, 0] = lm, rm
-            values, top = run(decode, {"input_ids": tokens, "rope_tok": tok, "rope_page": page,
+            cos, sin = rope_cos_sin(self.runtime, tok, page)
+            values, top = run(decode, {"input_ids": tokens, "rope_cos": cos, "rope_sin": sin,
                                        "write_index": slots, "local_mask": local, "remote_mask": remote})
             for r, index in enumerate(active):
                 if index is None:

@@ -46,6 +46,26 @@ impl Geometry {
     }
 }
 
+/// cos and sin of the page-2D RoPE angles of a token (`[angles, angles]`,
+/// float32 as upstream computes them), written to `cos` / `sin` (head_dim each).
+pub fn rope(runtime: &PackageRuntime, tok: i64, page: i64, cos: &mut [f32], sin: &mut [f32]) {
+    let half = runtime.rope_inv_freq.len();
+    let page = page.rem_euclid(runtime.rope_page_mod) as f32;
+    let tok = tok as f32;
+    for (j, &freq) in runtime.rope_inv_freq.iter().enumerate() {
+        let angle = if j < runtime.rope_tok_pairs {
+            tok * freq
+        } else {
+            page * freq
+        };
+        let (s, c) = angle.sin_cos();
+        cos[j] = c;
+        cos[j + half] = c;
+        sin[j] = s;
+        sin[j + half] = s;
+    }
+}
+
 /// Inputs of one decode row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodeRow {

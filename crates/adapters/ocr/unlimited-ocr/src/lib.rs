@@ -13,6 +13,13 @@
 //! both LLM sessions; [`sequence`] holds the per-document host logic
 //! (page-2D RoPE coordinates, the Page Gate's candidate blocks, the ring of
 //! generated slots, the page-count guard).
+//!
+//! Decode runs in a session whose shapes are fixed to a bucket of (rows,
+//! capacity), replayed as a CUDA graph from fixed device buffers: the step is
+//! ~480 small kernels, so launching them one by one would cost more than
+//! running them. Buckets are powers of two (rows up to `max_batch`, the block
+//! region from 512 slots) and their sessions are kept (a few, least recently
+//! used out). The router of each layer is the package's custom op library.
 
 mod artifacts;
 mod preprocess;
@@ -22,9 +29,10 @@ pub use artifacts::{PackageManifest, PackageRuntime, UnlimitedOcrArtifacts};
 pub use sequence::{DecodeRow, Finish, Geometry, Limits, Sequence};
 
 use local_backend_ort::{
-    CudaMemoryOptions, OrtBackend, OrtSession, OrtTensorData, OrtTensorInput, OrtTensorOutput,
-    ProviderKind, ProviderSelection, SessionProviderReport, SharedInitializers, SharedKvBinding,
-    SharedKvLayer, SharedKvPair,
+    CudaMemoryOptions, CudaSessionOptions, FixedTensorSpec, OrtBackend, OrtSession, OrtTensorData,
+    OrtTensorInput, OrtTensorOutput, ProviderKind, ProviderSelection, SessionProviderReport,
+    SharedInitializers, SharedKvBinding, SharedKvLayer, SharedKvPair, StaticIoBinding,
+    TensorElement,
 };
 use local_core::{
     FileRef, InferenceInput, InferenceOutput, ModelSpec, OcrDocument, OcrDocumentText,
@@ -49,6 +57,10 @@ pub const DEFAULT_MAX_PAGES: usize = 32;
 pub const DEFAULT_MAX_REQUEST_PAGES: usize = 256;
 /// Prompt tokens per prefill run.
 pub const PREFILL_CHUNK: usize = 1024;
+/// `0` turns the CUDA graph decode off (the spec's `cuda_graph`).
+pub const CUDA_GRAPH_ENV: &str = "LOCAL_UNLIMITED_OCR_CUDA_GRAPH";
+/// Decode sessions (one per bucket) kept loaded.
+const GRAPH_DECODERS: usize = 3;
 /// In the error for an int8 package without CUDA; the smoke scripts match it.
 pub const NEEDS_CUDA: &str = "packed for CUDA";
 const HOST_OUTPUTS: [&str; 2] = ["top_values", "top_ids"];
@@ -93,6 +105,8 @@ pub struct Settings {
     pub max_pages_per_document: usize,
     pub max_pages_per_request: usize,
     pub max_page_tokens: usize,
+    /// Decode as CUDA graphs of bucketed static shapes.
+    pub cuda_graph: bool,
 }
 
 #[derive(Debug)]
@@ -103,23 +117,48 @@ pub struct UnlimitedOcrAdapter {
     /// Token ids of the instruction after the page images.
     instruction: Vec<u32>,
     settings: Settings,
+    /// For the decode sessions loaded later (bucket shapes, CUDA graphs).
+    backend: OrtBackend,
+    cache: Option<KvCache>,
     vision: OrtSession,
     prefill: OrtSession,
-    decode: OrtSession,
-    cache: Option<KvCache>,
+    /// The dynamic-shape decode session (`cuda_graph` off), loaded on use.
+    decode: Option<OrtSession>,
+    /// Bucketed decode sessions, the most recently used last.
+    graph_decoders: Vec<GraphDecoder>,
     last_timings: OcrTimings,
-    /// Device weights of `prefill` and `decode`: must outlive both sessions,
-    /// so it is the last field.
-    _shared_weights: Option<SharedInitializers>,
+    /// Device weights of the LLM sessions: must outlive them, so it is the
+    /// last field.
+    shared_weights: Option<SharedInitializers>,
+}
+
+/// A decode session of fixed shapes, replayed as a CUDA graph.
+#[derive(Debug)]
+struct GraphDecoder {
+    rows: usize,
+    capacity: usize,
+    session: OrtSession,
+    /// The CUDA graph of the binding made last: every new binding (new cache
+    /// addresses) captures under a new id.
+    graph_id: i64,
 }
 
 /// One batched cache, bound to the prefill and the decode session.
 #[derive(Debug)]
 struct KvCache {
     prefill: SharedKvBinding,
-    decode: SharedKvBinding,
+    decode: DecodeBinding,
     rows: usize,
     capacity: usize,
+}
+
+#[derive(Debug)]
+enum DecodeBinding {
+    Dynamic(SharedKvBinding),
+    Graph {
+        binding: StaticIoBinding,
+        graph_id: i64,
+    },
 }
 
 impl UnlimitedOcrAdapter {
@@ -167,6 +206,10 @@ impl UnlimitedOcrAdapter {
         if int8_experts && backend.preferred_cuda_device().is_none() {
             return Err(needs_cuda("this worker (no usable CUDA device)"));
         }
+        let backend = match &artifacts.custom_ops {
+            Some(path) => backend.with_operator_library(path),
+            None => backend,
+        };
         let started = Instant::now();
         let vision = backend.load_session(&artifacts.vision)?;
         let shared_weights =
@@ -177,22 +220,25 @@ impl UnlimitedOcrAdapter {
                 )?),
                 _ => None,
             };
-        let load_llm = |path: &std::path::Path| match &shared_weights {
-            Some(shared) => backend.load_session_with_initializers(path, shared),
-            None => backend.load_session(path),
-        };
-        let prefill = load_llm(&artifacts.prefill)?;
-        let decode = load_llm(&artifacts.decode)?;
-        if int8_experts
-            && (prefill.provider() != ProviderKind::Cuda || decode.provider() != ProviderKind::Cuda)
-        {
-            return Err(needs_cuda(&format!("the {:?} provider", decode.provider())));
+        let prefill = load_llm(&backend, &artifacts.prefill, shared_weights.as_ref())?;
+        if int8_experts && prefill.provider() != ProviderKind::Cuda {
+            return Err(needs_cuda(&format!(
+                "the {:?} provider",
+                prefill.provider()
+            )));
+        }
+        if artifacts.custom_ops.is_some() && prefill.provider() != ProviderKind::Cuda {
+            return Err(InfraError::Unsupported(format!(
+                "model `{}`: the custom ops of {} are CUDA kernels; use a CUDA worker",
+                spec.id,
+                artifacts.root.display()
+            )));
         }
         tracing::info!(
             model_id = spec.id,
             root = %artifacts.root.display(),
             vision_provider = ?vision.provider(),
-            llm_provider = ?decode.provider(),
+            llm_provider = ?prefill.provider(),
             shared_weight_mib = shared_weights.as_ref().map(|w| w.bytes() >> 20),
             load_ms = started.elapsed().as_millis() as u64,
             ?settings,
@@ -204,12 +250,14 @@ impl UnlimitedOcrAdapter {
             tokenizer,
             instruction,
             settings,
+            backend,
+            cache: None,
             vision,
             prefill,
-            decode,
-            cache: None,
+            decode: None,
+            graph_decoders: Vec::new(),
             last_timings: OcrTimings::default(),
-            _shared_weights: shared_weights,
+            shared_weights,
         })
     }
 
@@ -226,7 +274,7 @@ impl UnlimitedOcrAdapter {
     }
 
     pub fn provider_report(&self) -> SessionProviderReport {
-        self.decode.provider_report()
+        self.prefill.provider_report()
     }
 
     pub fn last_timings(&self) -> &OcrTimings {
@@ -322,13 +370,17 @@ impl UnlimitedOcrAdapter {
                 Sequence::new(&runtime, &self.instruction, pages.len(), limits)
             })
             .collect::<Vec<_>>();
-        let region = geometry.region(sequences.iter().map(|s| s.block_region));
+        let needed = geometry.region(sequences.iter().map(|s| s.block_region));
+        let region = bucket_region(needed, geometry.min_blocks * geometry.block);
         let capacity = geometry.capacity(region);
-        let rows = settings
-            .max_batch
-            .min(sequences.len())
-            .min(settings.max_batch_slots / capacity)
-            .max(1);
+        let rows = bucket_rows(
+            settings
+                .max_batch
+                .min(sequences.len())
+                .min(settings.max_batch_slots / capacity)
+                .max(1),
+            settings.max_batch,
+        );
         self.ensure_cache(rows, capacity, &runtime)?;
 
         let mut timings = OcrTimings {
@@ -480,6 +532,18 @@ impl UnlimitedOcrAdapter {
             };
             image_cursor += images;
             let (local, remote) = sequence.prefill_masks(start, end, capacity, region);
+            let dim = runtime.head_dim;
+            let mut cos = vec![0f32; len * dim];
+            let mut sin = vec![0f32; len * dim];
+            for (i, q) in (start..end).enumerate() {
+                sequence::rope(
+                    runtime,
+                    sequence.rope_tok[q],
+                    sequence.rope_page[q],
+                    &mut cos[i * dim..(i + 1) * dim],
+                    &mut sin[i * dim..(i + 1) * dim],
+                );
+            }
             let i64s = |values: Vec<i64>| OrtTensorData::I64(values);
             let inputs = vec![
                 tensor(
@@ -498,16 +562,8 @@ impl UnlimitedOcrAdapter {
                     vec![rows.len() / hidden, hidden],
                     OrtTensorData::F32(rows),
                 ),
-                tensor(
-                    "rope_tok",
-                    vec![1, len],
-                    i64s(sequence.rope_tok[start..end].to_vec()),
-                ),
-                tensor(
-                    "rope_page",
-                    vec![1, len],
-                    i64s(sequence.rope_page[start..end].to_vec()),
-                ),
+                tensor("rope_cos", vec![1, len, dim], OrtTensorData::F32(cos)),
+                tensor("rope_sin", vec![1, len, dim], OrtTensorData::F32(sin)),
                 tensor(
                     "write_index",
                     vec![len],
@@ -549,9 +605,10 @@ impl UnlimitedOcrAdapter {
         let rows = cache.rows;
         let capacity = cache.capacity;
         let nblk = region / runtime.block_size;
+        let dim = runtime.head_dim;
         let mut tokens = vec![0i64; rows];
-        let mut rope_tok = vec![0i64; rows];
-        let mut rope_page = vec![0i64; rows];
+        let mut cos = vec![0f32; rows * dim];
+        let mut sin = vec![0f32; rows * dim];
         // An idle row writes its own last ring slot and reads only it.
         let mut slots = vec![(capacity - 1) as i64; rows];
         let mut local = vec![false; rows * capacity];
@@ -561,8 +618,13 @@ impl UnlimitedOcrAdapter {
                 Some(index) => {
                     let inputs = sequences[*index].decode_row(capacity, region);
                     tokens[row] = i64::from(inputs.token);
-                    rope_tok[row] = inputs.rope_tok;
-                    rope_page[row] = inputs.rope_page;
+                    sequence::rope(
+                        runtime,
+                        inputs.rope_tok,
+                        inputs.rope_page,
+                        &mut cos[row * dim..(row + 1) * dim],
+                        &mut sin[row * dim..(row + 1) * dim],
+                    );
                     slots[row] = inputs.slot as i64;
                     local[row * capacity..(row + 1) * capacity].copy_from_slice(&inputs.local);
                     remote[row * nblk..(row + 1) * nblk].copy_from_slice(&inputs.remote);
@@ -570,25 +632,45 @@ impl UnlimitedOcrAdapter {
                 None => local[row * capacity + capacity - 1] = true,
             }
         }
-        let inputs = vec![
-            tensor("input_ids", vec![rows, 1], OrtTensorData::I64(tokens)),
-            tensor("rope_tok", vec![rows, 1], OrtTensorData::I64(rope_tok)),
-            tensor("rope_page", vec![rows, 1], OrtTensorData::I64(rope_page)),
-            tensor("write_index", vec![rows], OrtTensorData::I64(slots)),
-            tensor(
-                "local_mask",
-                vec![rows, 1, capacity],
-                OrtTensorData::Bool(local),
-            ),
-            tensor(
-                "remote_mask",
-                vec![rows, 1, nblk],
-                OrtTensorData::Bool(remote),
-            ),
-        ];
-        let outputs = self
-            .decode
-            .run_shared_kv_binding_outputs(&mut cache.decode, inputs)?;
+        let outputs = match &mut cache.decode {
+            DecodeBinding::Graph { binding, graph_id } => {
+                binding.write("input_ids", &OrtTensorData::I64(tokens))?;
+                binding.write("rope_cos", &OrtTensorData::F32(cos))?;
+                binding.write("rope_sin", &OrtTensorData::F32(sin))?;
+                binding.write("write_index", &OrtTensorData::I64(slots))?;
+                binding.write("local_mask", &OrtTensorData::Bool(local))?;
+                binding.write("remote_mask", &OrtTensorData::Bool(remote))?;
+                let decoder = self
+                    .graph_decoders
+                    .iter_mut()
+                    .find(|d| d.rows == rows && d.capacity == capacity)
+                    .expect("the cache's decode session is loaded");
+                decoder.session.run_static_fixed(binding, Some(*graph_id))?;
+                vec![binding.read("top_ids")?]
+            }
+            DecodeBinding::Dynamic(binding) => {
+                let inputs = vec![
+                    tensor("input_ids", vec![rows, 1], OrtTensorData::I64(tokens)),
+                    tensor("rope_cos", vec![rows, 1, dim], OrtTensorData::F32(cos)),
+                    tensor("rope_sin", vec![rows, 1, dim], OrtTensorData::F32(sin)),
+                    tensor("write_index", vec![rows], OrtTensorData::I64(slots)),
+                    tensor(
+                        "local_mask",
+                        vec![rows, 1, capacity],
+                        OrtTensorData::Bool(local),
+                    ),
+                    tensor(
+                        "remote_mask",
+                        vec![rows, 1, nblk],
+                        OrtTensorData::Bool(remote),
+                    ),
+                ];
+                self.decode
+                    .as_mut()
+                    .expect("the dynamic decode session is loaded")
+                    .run_shared_kv_binding_outputs(binding, inputs)?
+            }
+        };
         let ids = top_ids(&outputs, rows, runtime.top_logits)?;
         for (row, index) in active.iter().enumerate() {
             if let Some(index) = index {
@@ -638,14 +720,52 @@ impl UnlimitedOcrAdapter {
         let prefill = self
             .prefill
             .create_zeroed_shared_kv_layers(&layers, &HOST_OUTPUTS)?;
-        let decode = self
-            .decode
-            .share_kv_binding_outputs(&prefill, &HOST_OUTPUTS)?;
+        let started = Instant::now();
+        let decode = if self.settings.cuda_graph {
+            let nblk = (capacity - runtime.ring) / runtime.block_size;
+            let decoder = self.graph_decoder(rows, capacity, nblk)?;
+            decoder.graph_id += 1;
+            let graph_id = decoder.graph_id;
+            let fixed_inputs = [
+                FixedTensorSpec::new("input_ids", TensorElement::I64, &[rows, 1]),
+                FixedTensorSpec::new("rope_cos", TensorElement::F32, &[rows, 1, runtime.head_dim]),
+                FixedTensorSpec::new("rope_sin", TensorElement::F32, &[rows, 1, runtime.head_dim]),
+                FixedTensorSpec::new("write_index", TensorElement::I64, &[rows]),
+                FixedTensorSpec::new("local_mask", TensorElement::Bool, &[rows, 1, capacity]),
+                FixedTensorSpec::new("remote_mask", TensorElement::Bool, &[rows, 1, nblk]),
+            ];
+            let fixed_outputs = [
+                FixedTensorSpec::new(
+                    "top_values",
+                    TensorElement::F32,
+                    &[rows, runtime.top_logits],
+                ),
+                FixedTensorSpec::new("top_ids", TensorElement::I64, &[rows, runtime.top_logits]),
+            ];
+            let binding = decoder.session.create_static_binding_on_kv(
+                &prefill,
+                &fixed_inputs,
+                &fixed_outputs,
+            )?;
+            DecodeBinding::Graph { binding, graph_id }
+        } else {
+            if self.decode.is_none() {
+                self.decode = Some(load_llm(
+                    &self.backend,
+                    &self.artifacts.decode,
+                    self.shared_weights.as_ref(),
+                )?);
+            }
+            let decode = self.decode.as_ref().expect("just loaded");
+            DecodeBinding::Dynamic(decode.share_kv_binding_outputs(&prefill, &HOST_OUTPUTS)?)
+        };
         tracing::debug!(
             model_id = %self.model_id,
             rows,
             capacity,
             cache_mib = prefill.bytes() >> 20,
+            cuda_graph = self.settings.cuda_graph,
+            bind_ms = started.elapsed().as_millis() as u64,
             "Unlimited-OCR cache allocated"
         );
         self.cache = Some(KvCache {
@@ -656,6 +776,92 @@ impl UnlimitedOcrAdapter {
         });
         Ok(())
     }
+}
+
+impl UnlimitedOcrAdapter {
+    /// The decode session of a bucket (loaded on first use, the least
+    /// recently used dropped beyond [`GRAPH_DECODERS`]).
+    fn graph_decoder(
+        &mut self,
+        rows: usize,
+        capacity: usize,
+        nblk: usize,
+    ) -> Result<&mut GraphDecoder> {
+        if let Some(index) = self
+            .graph_decoders
+            .iter()
+            .position(|d| d.rows == rows && d.capacity == capacity)
+        {
+            let decoder = self.graph_decoders.remove(index);
+            self.graph_decoders.push(decoder);
+        } else {
+            let started = Instant::now();
+            let backend = self
+                .backend
+                .clone()
+                .with_dimension_override("batch", rows as i64)
+                .with_dimension_override("capacity", capacity as i64)
+                .with_dimension_override("blocks", nblk as i64)
+                .with_cuda_session_options(CudaSessionOptions {
+                    cuda_graph: true,
+                    ..CudaSessionOptions::default()
+                });
+            let session = load_llm(
+                &backend,
+                &self.artifacts.decode,
+                self.shared_weights.as_ref(),
+            )?;
+            if session.provider() != ProviderKind::Cuda {
+                return Err(InfraError::Unsupported(format!(
+                    "Unlimited-OCR CUDA graph decode needs CUDA, got {:?}",
+                    session.provider()
+                )));
+            }
+            tracing::info!(
+                model_id = %self.model_id,
+                rows,
+                capacity,
+                load_ms = started.elapsed().as_millis() as u64,
+                "Unlimited-OCR decode session loaded"
+            );
+            if self.graph_decoders.len() >= GRAPH_DECODERS {
+                self.graph_decoders.remove(0);
+            }
+            self.graph_decoders.push(GraphDecoder {
+                rows,
+                capacity,
+                session,
+                graph_id: 0,
+            });
+        }
+        Ok(self.graph_decoders.last_mut().expect("just pushed"))
+    }
+}
+
+fn load_llm(
+    backend: &OrtBackend,
+    path: &std::path::Path,
+    shared: Option<&SharedInitializers>,
+) -> Result<OrtSession> {
+    match shared {
+        Some(shared) => backend.load_session_with_initializers(path, shared),
+        None => backend.load_session(path),
+    }
+}
+
+/// Rows of a cache: a power of two (the bucket of the decode session), at
+/// most `max_batch`.
+fn bucket_rows(needed: usize, max_batch: usize) -> usize {
+    needed.max(1).next_power_of_two().min(max_batch.max(1))
+}
+
+/// The block region of a cache: `min` doubled until it holds `needed`.
+fn bucket_region(needed: usize, min: usize) -> usize {
+    let mut region = min.max(1);
+    while region < needed {
+        region *= 2;
+    }
+    region
 }
 
 /// The row's next token; when the n-gram ban covers every returned logit
@@ -738,6 +944,14 @@ fn settings(spec: &ModelSpec, runtime: &PackageRuntime) -> Result<Settings> {
         max_pages_per_request: number("max_pages_per_request", None, DEFAULT_MAX_REQUEST_PAGES)?
             .max(1),
         max_page_tokens: number("max_page_tokens", None, runtime.max_page_tokens)?,
+        cuda_graph: match std::env::var(CUDA_GRAPH_ENV) {
+            Ok(value) => !matches!(value.trim(), "0" | "false" | "off"),
+            Err(_) => spec
+                .metadata
+                .get("cuda_graph")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
+        },
     })
 }
 

@@ -97,15 +97,19 @@ with `<BLOCK>category[x1, y1, x2, y2]<FORK>` (coordinates 0–999, titles as
 | `max_batch_slots` | 16384 | cache slots of all rows (~66 KB each); a one-page document takes 640, a 10-page one 2880 |
 | `max_pages_per_document` | 32 | longer documents are refused: split them |
 | `max_pages_per_request` | 256 | pages of all documents of a request |
+| `cuda_graph` | true | decode as CUDA graphs of bucketed shapes (rows and block region in powers of two) |
 
 `LOCAL_UNLIMITED_OCR_MAX_BATCH` and `LOCAL_UNLIMITED_OCR_MAX_NEW_TOKENS` override
 the first two for a worker.
 
-On an RTX 4090 (CUDA 12.8 runtime): one row decodes ~180 tokens/s; the decode
-step grows slowly with the batch, so 5 one-page documents together run at
-~375 tokens/s (5 pages of the paper plus the smoke page: 7.2 s, against 17.3 s
-as one 5-page document), and the graph reaches ~1600 tokens/s at 16 rows. GPU
-memory peaks at ~6.3 GB (vision encoder), ~5.2 GB while decoding. Text matches
-upstream's bf16 `infer` with boxes ignored; box coordinates differ by 1/1000 at
-times (FP16, int8 experts, resampling, and non-deterministic CUDA kernels).
+On an RTX 4090 (CUDA 12.8 runtime), decode runs as CUDA graphs with the
+package's custom ops (`libuocr_ops.so`, built by the export; the package needs
+CUDA): one row decodes ~465 tokens/s (v1: ~400), and rows in parallel share the
+step, so 5 one-page documents run at ~790 tokens/s (five pages of the paper plus
+the smoke page: 3.7 s, against 8.7 s as one 5-page document and 8.5 s for v1
+page by page). GPU memory peaks at ~6.7 GB (vision encoder), ~5.8 GB while
+decoding. Text matches upstream's bf16 `infer` with boxes ignored; box
+coordinates differ by 1/1000 at times (FP16, int8 experts, resampling, and
+non-deterministic CUDA kernels). `cuda_graph: false` (or
+`LOCAL_UNLIMITED_OCR_CUDA_GRAPH=0`) decodes without CUDA graphs.
 Details: [implementation notes](../implementation-notes.md#document-ocr-unlimited-ocr-2).

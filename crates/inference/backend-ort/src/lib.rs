@@ -32,6 +32,7 @@ pub use shared_initializers::{InitializerRange, SharedInitializers};
 struct SessionExtras<'a> {
     config_entries: &'a [(String, String)],
     dimension_overrides: &'a [(String, i64)],
+    operator_libraries: &'a [PathBuf],
     initializers: &'a [(String, std::sync::Arc<DynValue>)],
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     cuda_memory: Option<CudaMemoryOptions>,
@@ -483,6 +484,7 @@ pub struct OrtBackend {
     cuda_memory: Option<CudaMemoryOptions>,
     cuda_options: CudaSessionOptions,
     dimension_overrides: Vec<(String, i64)>,
+    operator_libraries: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +502,7 @@ impl OrtBackend {
             cuda_memory: None,
             cuda_options: CudaSessionOptions::default(),
             dimension_overrides: Vec::new(),
+            operator_libraries: Vec::new(),
         }
     }
 
@@ -544,6 +547,13 @@ impl OrtBackend {
         self
     }
 
+    /// Registers the custom operator library at `path` (ORT's
+    /// `RegisterCustomOpsLibrary_V2`) in every session this backend loads.
+    pub fn with_operator_library(mut self, path: impl Into<PathBuf>) -> Self {
+        self.operator_libraries.push(path.into());
+        self
+    }
+
     pub fn with_cpu_session_options(mut self, options: CpuSessionOptions) -> Result<Self> {
         if options.intra_threads == 0 || options.inter_threads == 0 {
             return Err(InfraError::Backend(
@@ -577,6 +587,7 @@ impl OrtBackend {
         let extras = SessionExtras {
             config_entries: &self.config_entries,
             dimension_overrides: &self.dimension_overrides,
+            operator_libraries: &self.operator_libraries,
             initializers,
             cuda_memory: self.cuda_memory,
             cuda: self.cuda_options,
@@ -851,6 +862,9 @@ impl RealSession {
             builder = builder
                 .with_dimension_override(name, *size)
                 .map_err(map_ort_err)?;
+        }
+        for path in extras.operator_libraries {
+            builder = builder.with_operator_library(path).map_err(map_ort_err)?;
         }
         for (name, value) in extras.initializers {
             builder = builder

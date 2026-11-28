@@ -35,7 +35,32 @@ fn runtime() -> PackageRuntime {
         ngram_window_page: 128,
         ngram_window_document: 1024,
         max_page_tokens: 6,
+        rope_inv_freq: vec![0.5, 1.0],
+        rope_tok_pairs: 1,
+        rope_page_mod: 2,
     }
+}
+
+#[test]
+fn rope_angles_split_token_and_page_pairs() {
+    let mut cos = [0f32; 4];
+    let mut sin = [0f32; 4];
+    sequence::rope(&runtime(), 3, 5, &mut cos, &mut sin);
+    // Pair 0: token 3 x 0.5; pair 1: page 5 mod 2 = 1 x 1.0; both halves alike.
+    for (j, angle) in [(0, 1.5f32), (1, 1.0), (2, 1.5), (3, 1.0)] {
+        assert!((cos[j] - angle.cos()).abs() < 1e-6 && (sin[j] - angle.sin()).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn buckets_are_powers_of_two() {
+    assert_eq!(bucket_rows(1, 8), 1);
+    assert_eq!(bucket_rows(3, 8), 4);
+    assert_eq!(bucket_rows(5, 8), 8);
+    assert_eq!(bucket_rows(5, 6), 6);
+    assert_eq!(bucket_region(288, 512), 512);
+    assert_eq!(bucket_region(832, 512), 1024);
+    assert_eq!(bucket_region(2048, 512), 2048);
 }
 
 fn limits() -> Limits {

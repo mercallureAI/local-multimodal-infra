@@ -27,6 +27,13 @@
         cuda.cudnn
       ];
 
+      # nvcc 12.8 (with a gcc it supports) and the static CUDA runtime, for the
+      # Unlimited-OCR custom op library (scripts/local/uocr_ops_build.py).
+      cudaBuild = pkgs.symlinkJoin {
+        name = "lmi-cuda-12.8-build";
+        paths = [ cuda.cuda_nvcc cuda.cuda_cudart cuda.cccl ];
+      };
+
       # libstdc++ / zlib for the prebuilt ONNX Runtime libraries and the pip
       # wheels: binaries built here use Nix's loader, which ignores nix-ld.
       hostLibs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
@@ -81,6 +88,9 @@
           packages = common;
           shellHook = ''
             export LD_LIBRARY_PATH="/run/opengl-driver/lib:${lib.makeLibraryPath hostLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export CUDA_HOME="${cudaBuild}"
+            export NVCC="${cudaBuild}/bin/nvcc"
+            export NVCC_CCBIN="${cuda.backendStdenv.cc}/bin/c++"
             # Triton (upstream's sparse attention kernels) looks for libcuda
             # through /sbin/ldconfig, which NixOS does not have.
             export TRITON_LIBCUDA_PATH=/run/opengl-driver/lib

@@ -45,13 +45,13 @@ pub struct SharedKvLayer {
 
 /// The cache tensors, shared by every binding made over them.
 #[derive(Debug)]
-struct KvStore {
+pub(crate) struct KvStore {
     /// Owning device tensors, one per pair, with their shape and element.
-    layers: Vec<(SharedKvPair, DynValue, [usize; 4], TensorElement)>,
+    pub(crate) layers: Vec<(SharedKvPair, DynValue, [usize; 4], TensorElement)>,
     /// The first layer's shape and element (the uniform-cache accessors).
     shape: [usize; 4],
     element: TensorElement,
-    device: (ProviderKind, Option<u32>),
+    pub(crate) device: (ProviderKind, Option<u32>),
     // Fields drop in declaration order: the tensors before their allocator.
     _allocator: Allocator,
 }
@@ -69,7 +69,7 @@ pub struct SharedKvBinding {
     binding: IoBinding,
     session: Arc<SharedSessionInner>,
     host_outputs: Vec<String>,
-    store: Arc<KvStore>,
+    pub(crate) store: Arc<KvStore>,
     /// Last: held while the fields above are released (see `Drop`).
     drop_gate: crate::gpu_gate::DropGate,
 }

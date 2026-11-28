@@ -21,6 +21,9 @@ pub struct PackageManifest {
     pub precision: PackagePrecision,
     #[serde(default)]
     pub device_shared_initializers: Option<DeviceSharedInitializers>,
+    /// ONNX Runtime custom op library (CUDA) the LLM graphs use.
+    #[serde(default)]
+    pub custom_ops_library: Option<String>,
 }
 
 /// Weights the prefill and decode graphs both reference: uploaded once and
@@ -76,6 +79,12 @@ pub struct PackageRuntime {
     pub ngram_window_document: usize,
     /// Page-count guard: a page this long is closed (the next `<PAGE>` forced).
     pub max_page_tokens: usize,
+    /// Page-2D RoPE: angle `j` is `tok * f[j]` for `j < rope_tok_pairs`, else
+    /// `(page mod rope_page_mod) * f[j]`; the graphs take cos/sin of
+    /// `[angles, angles]`.
+    pub rope_inv_freq: Vec<f32>,
+    pub rope_tok_pairs: usize,
+    pub rope_page_mod: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +94,7 @@ pub struct UnlimitedOcrArtifacts {
     pub prefill: PathBuf,
     pub decode: PathBuf,
     pub tokenizer: PathBuf,
+    pub custom_ops: Option<PathBuf>,
     pub manifest: PackageManifest,
 }
 
@@ -131,9 +141,24 @@ impl UnlimitedOcrArtifacts {
             .device_shared_initializers
             .as_ref()
             .map(|shared| root.join(&shared.data_file));
+        let custom_ops = manifest
+            .custom_ops_library
+            .as_ref()
+            .map(|name| root.join(name));
+        if manifest.runtime.rope_inv_freq.len() * 2 != manifest.runtime.head_dim
+            || manifest.runtime.rope_tok_pairs > manifest.runtime.rope_inv_freq.len()
+            || manifest.runtime.rope_page_mod <= 0
+        {
+            return Err(InfraError::Adapter(format!(
+                "{}: rope_inv_freq / rope_tok_pairs / rope_page_mod do not fit head_dim {}",
+                manifest_path.display(),
+                manifest.runtime.head_dim
+            )));
+        }
         for path in [&vision, &prefill, &decode, &tokenizer]
             .into_iter()
             .chain(shared_data.as_ref())
+            .chain(custom_ops.as_ref())
         {
             if !path.is_file() {
                 return Err(missing(
@@ -147,6 +172,7 @@ impl UnlimitedOcrArtifacts {
             prefill,
             decode,
             tokenizer,
+            custom_ops,
             manifest,
         })
     }
