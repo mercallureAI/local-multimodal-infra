@@ -58,7 +58,7 @@
 | 模型 | 说明 | 精度 | 获取 | 硬件 |
 | --- | --- | --- | --- | --- |
 | `ppocrv5-mobile-onnx` | PP-OCRv5 文字行：场景文字、界面、名牌；也用于读取待审核图片中的文字 | FP32 | 下载 | CPU / GPU |
-| `unlimited-ocr-onnx` | Unlimited-OCR 整页文档：版面坐标、HTML 表格 | FP16 + INT8 专家 | 导出 | 仅 GPU |
+| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 单页或多页文档、多文档并行，密集页面自动分块识别：版面坐标、HTML 表格 | FP16 + INT4 专家 | 导出 | 仅 GPU |
 
 ### 内容审核 · [文档](docs/models/moderation.md)
 
@@ -80,13 +80,13 @@
 ```bash
 cp .env.example .env    # 替换其中的占位 token
 
-docker compose up -d --build                                                    # CPU
-ORT_CUDA_VERSION=12 docker compose -f docker-compose-nvidia.yml up -d --build   # 或 NVIDIA GPU
+docker compose up -d --build                                    # CPU
+docker compose -f docker-compose-nvidia.yml up -d --build       # 或 NVIDIA GPU
 
 curl --fail http://127.0.0.1:17890/health
 ```
 
-NVIDIA 版需要 Linux x86_64、支持 CUDA 12 的驱动、NVIDIA Container Toolkit 和 Compose 2.30+；只有 worker 使用 GPU（CUDA 12.8 + cuDNN 镜像），controller 用 CPU 镜像。模型不打进镜像，放在 `./workdir/models`。
+NVIDIA 版需要 Linux x86_64、支持 CUDA 13 的驱动（580 及以上）、NVIDIA Container Toolkit 和 Compose 2.30+；只有 worker 使用 GPU（CUDA 13.0 + cuDNN 9），controller 用 CPU 镜像。Dockerfile 在官方 `nixos/nix` 镜像里用 Nix 构建（`flake.nix`），镜像只含 Nix 产物，宿主机只需要 Docker。模型不打进镜像，放在 `./workdir/models`。
 
 下载一个模型：
 
@@ -164,7 +164,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 
 ## GPU 与 ONNX Runtime
 
-- 使用官方 ONNX Runtime 1.31.0，运行时动态加载（ort `load-dynamic`），编译时不需要它。Docker 镜像已内置：CPU 版，以及 GPU 版的 CUDA 12 构建（CUDA 12.8 + cuDNN 镜像）。
+- 使用官方 ONNX Runtime 1.31.0，运行时动态加载（ort `load-dynamic`），编译时不需要它。镜像已内置：CPU 版，以及 GPU 版的 CUDA 13 构建（CUDA 13.0 + cuDNN 9），均取自官方 NuGet 包，由 Nix 固定版本。
 - 源码构建（Rust 1.92+）：GPU 版必须加 `--features cuda`，否则所有模型都在 CPU 上运行；再用 `fetch_onnxruntime` 把校验过 SHA-256 的 ONNX Runtime 放到二进制旁边：
 
   ```bash
@@ -172,7 +172,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
   python -m scripts.local.fetch_onnxruntime      # CPU 版加 --cpu
   ```
 
-- worker 优先加载 `ORT_DYLIB_PATH`，否则加载二进制旁的 ONNX Runtime。Windows 上需要在 PATH 中提供 CUDA 12.8+ 运行时（cudart、cuBLAS）与 cuDNN 9，且不要让它加载 `C:\Windows\System32\onnxruntime.dll`。
+- worker 优先加载 `ORT_DYLIB_PATH`，否则加载二进制旁的 ONNX Runtime。Windows 上需要在 PATH 中提供 CUDA 13 运行时（cudart、cuBLAS、cuRAND）与 CUDA 13 版 cuDNN 9，且不要让它加载 `C:\Windows\System32\onnxruntime.dll`。
 - `/health` 只说明服务在运行；模型实际使用的 provider 见 worker 日志 `lazy loading model`。
 
 ## 文档
@@ -198,7 +198,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 - [QwenAudio/Fun-ASR](https://github.com/QwenAudio/Fun-ASR)：Fun-ASR-Nano 的模型结构、提示词与推理流程
 - [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics)：YOLO 预处理、输出解码与 COCO 标签
 - [PaddlePaddle/PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)：PP-OCRv5、DB 检测后处理与 CTC 解码
-- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR)：预处理、提示词、R-SWA 与防重复采样
+- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR)（Unlimited-OCR-2）：预处理、多页提示词、SR-SWA、页数守卫与防重复采样
 - [index-tts/index-tts](https://github.com/index-tts/index-tts)、[DakeQQ/Text-to-Speech-TTS-ONNX](https://github.com/DakeQQ/Text-to-Speech-TTS-ONNX)：IndexTTS 及其 ONNX 导出与推理
 - [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)：Qwen3-TTS（`qwen-tts`），导出与校验的参考
 - [PaddlePaddle/PaddleSpeech](https://github.com/PaddlePaddle/PaddleSpeech)、[wetext-rs](https://github.com/SpenserCai/wetext-rs)（[wetext](https://github.com/pengzhendong/wetext)）、[jieba-rs](https://github.com/messense/jieba-rs)：中文 TTS 前端（见[实现说明](docs/implementation-notes.md#mandarin-text-frontend-zh-tts-frontend)）

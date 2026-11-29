@@ -1,3 +1,4 @@
+# Dockerfile builds the image with Nix (flake.nix) in nixos/nix.
 x-local-service: &local-service
   build:
     context: .
@@ -12,6 +13,8 @@ x-local-service: &local-service
       https_proxy: ${https_proxy:-}
       all_proxy: ${all_proxy:-}
       no_proxy: ${no_proxy:-}
+      # Extra Nix binary caches (space-separated URLs).
+      NIX_SUBSTITUTERS: ${NIX_SUBSTITUTERS:-}
   image: local-multimodal-infra:local
   volumes:
     # Persists runtime data/db/uploads and the explicit model artifact directory.

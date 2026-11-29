@@ -24,6 +24,15 @@ Replace the placeholders in `.env`:
 | `LOCAL_MCP_INFER_TOKENS` | comma-separated inference tokens; empty = inference is unauthenticated |
 | `LOCAL_PUBLIC_BASE_URL` | the controller URL clients see, used in upload URLs |
 
+The Dockerfiles build the images with Nix: in the official `nixos/nix`
+image they build the flake's root file system (`.#rootfs-cpu` /
+`.#rootfs-cuda`) and copy it with its Nix closure into an empty image, so the
+containers run on Nix's libraries alone (no distribution, no shell). The host
+needs only Docker. The first build downloads a few GB (nixpkgs, CUDA, crates);
+the Compose files pass HTTP(S)_PROXY through, and `NIX_SUBSTITUTERS`
+(space-separated URLs) adds closer binary caches, e.g.
+`NIX_SUBSTITUTERS=https://mirror.sjtu.edu.cn/nix-channels/store`.
+
 CPU:
 
 ```bash
@@ -31,12 +40,11 @@ docker compose up -d --build
 curl --fail http://127.0.0.1:17890/health
 ```
 
-NVIDIA GPU (Linux x86_64; NVIDIA driver for CUDA 12, NVIDIA Container Toolkit,
+NVIDIA GPU (Linux x86_64; NVIDIA driver for CUDA 13 (580+), NVIDIA Container Toolkit,
 Compose 2.30+). Only the worker gets the GPU; the controller is the CPU image:
 
 ```bash
-ORT_CUDA_VERSION=12 docker compose -f docker-compose-nvidia.yml up -d --build
-docker compose -f docker-compose-nvidia.yml exec worker nvidia-smi
+docker compose -f docker-compose-nvidia.yml up -d --build
 ```
 
 `/health` says the services are up, not that a model runs on the GPU: the
@@ -84,6 +92,28 @@ never let it pick up `C:\Windows\System32\onnxruntime.dll`.
 
 Each model category is a cargo feature of the binaries (all on by default):
 an audio-only worker is `--no-default-features --features audio,cuda`.
+
+### Nix (NixOS / Linux x86_64)
+
+`flake.nix` has two shells (nixpkgs pinned to the workstation's commit), the
+containers' root file systems (`.#rootfs-cpu`, `.#rootfs-cuda`, built by the
+Dockerfiles) and their parts (`.#onnxruntime-cuda`, `.#onnxruntime-cpu`,
+`.#services`, `.#worker-cuda`):
+
+```bash
+nix develop              # Rust 1.99, Python 3.11 + uv, CUDA 13.0 + cuDNN 9.27 on LD_LIBRARY_PATH,
+                         # nvcc 13.0, ORT_DYLIB_PATH = the flake's ONNX Runtime 1.31 (CUDA 13)
+nix develop .#ocr-export # the same tools plus .venv-ocr-export (torch / onnxruntime-gpu CUDA 13
+                         # wheels, scripts/local/requirements/unlimited-ocr-export.txt) for the
+                         # Unlimited-OCR export and parity scripts; reinstalled when the file changes
+```
+
+`fetch_onnxruntime` (for builds outside Nix, e.g. Windows) keeps its download
+cache in `target/ort-cache` (or `--cache`); when the NuGet package cannot be
+downloaded it accepts the libraries unpacked in
+`<cache>/microsoft.ml.onnxruntime.gpu.linux.1.31.0/` (or `--from-dir`) and
+checks each one's SHA-256. In a fresh worktree, `git add flake.nix flake.lock` first: flakes only
+see tracked files.
 
 ## Checking a deployment
 

@@ -62,7 +62,7 @@ package, export it locally from the source model as its doc shows.
 | Model | What | Precision | Get it | Hardware |
 | --- | --- | --- | --- | --- |
 | `ppocrv5-mobile-onnx` | PP-OCRv5 text lines: scene text, UIs, name tags; also reads the text in images under moderation | FP32 | download | CPU / GPU |
-| `unlimited-ocr-onnx` | Unlimited-OCR whole pages: layout boxes, HTML tables | FP16 + INT8 experts | export | GPU only |
+| `unlimited-ocr-2-onnx` | Unlimited-OCR-2 documents of one or more pages, several in parallel, tiles for dense pages: layout boxes, HTML tables | FP16 + INT4 experts | export | GPU only |
 
 ### Content moderation · [docs](docs/models/moderation.md)
 
@@ -88,15 +88,17 @@ fallback and overriding a model's config: [models](docs/models/README.md).
 ```bash
 cp .env.example .env    # replace the placeholder tokens
 
-docker compose up -d --build                                                    # CPU
-ORT_CUDA_VERSION=12 docker compose -f docker-compose-nvidia.yml up -d --build   # or NVIDIA GPU
+docker compose up -d --build                                    # CPU
+docker compose -f docker-compose-nvidia.yml up -d --build       # or NVIDIA GPU
 
 curl --fail http://127.0.0.1:17890/health
 ```
 
-The NVIDIA stack needs Linux x86_64, a driver for CUDA 12, the NVIDIA
-Container Toolkit and Compose 2.30+; only the worker gets the GPU (a CUDA 12.8
-+ cuDNN image), the controller is the CPU image. Models are not baked into the
+The NVIDIA stack needs Linux x86_64, a driver for CUDA 13 (580+), the NVIDIA
+Container Toolkit and Compose 2.30+; only the worker gets the GPU (CUDA 13.0 +
+cuDNN 9), the controller is the CPU image. The Dockerfiles build the images
+with Nix (`flake.nix`) in the official `nixos/nix` image; the images hold only
+Nix's build output, and the host needs only Docker. Models are not baked into the
 images; they live in `./workdir/models`.
 
 Download a model:
@@ -211,8 +213,9 @@ application (a desktop client, say) as path or git dependencies:
 ## GPU and ONNX Runtime
 
 - The official ONNX Runtime 1.31.0, loaded at run time (ort `load-dynamic`),
-  so building needs none. The Docker images ship it: the CPU build, and the
-  CUDA 12 build in the GPU image (CUDA 12.8 + cuDNN).
+  so building needs none. The images ship it (from the official NuGet packages,
+  pinned by Nix): the CPU build, and the CUDA 13 build in the GPU image (CUDA
+  13.0 + cuDNN 9).
 - From source (Rust 1.92+): a GPU build needs `--features cuda`, without it
   every model runs on the CPU; `fetch_onnxruntime` then puts the
   SHA-256-checked ONNX Runtime beside the binaries:
@@ -223,7 +226,8 @@ application (a desktop client, say) as path or git dependencies:
   ```
 
 - The worker loads `ORT_DYLIB_PATH` if set, else the ONNX Runtime beside it.
-  On Windows put a CUDA 12.8+ runtime (cudart, cuBLAS) and cuDNN 9 on PATH,
+  On Windows put a CUDA 13 runtime (cudart, cuBLAS, cuRAND) and cuDNN 9 for
+  CUDA 13 on PATH,
   and never let it pick up `C:\Windows\System32\onnxruntime.dll`.
 - `/health` says the services are up; the providers a model really uses are
   in the worker's `lazy loading model` log line.
@@ -258,7 +262,7 @@ Upstream code this project ports or follows:
 - [QwenAudio/Fun-ASR](https://github.com/QwenAudio/Fun-ASR): Fun-ASR-Nano's model structure, prompt and inference flow.
 - [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics): YOLO preprocessing, output decoding and the COCO labels.
 - [PaddlePaddle/PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR): PP-OCRv5, DB detection post-processing and CTC decoding.
-- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR): preprocessing, prompt, R-SWA and the no-repeat sampling.
+- [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR) (Unlimited-OCR-2): preprocessing, the multi-page prompt, SR-SWA, the page guard and the no-repeat sampling.
 - [index-tts/index-tts](https://github.com/index-tts/index-tts), [DakeQQ/Text-to-Speech-TTS-ONNX](https://github.com/DakeQQ/Text-to-Speech-TTS-ONNX): IndexTTS and its ONNX export and inference.
 - [QwenLM/Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS): Qwen3-TTS (`qwen-tts`), the reference for the export and its checks.
 - [PaddlePaddle/PaddleSpeech](https://github.com/PaddlePaddle/PaddleSpeech), [wetext-rs](https://github.com/SpenserCai/wetext-rs) ([wetext](https://github.com/pengzhendong/wetext)), [jieba-rs](https://github.com/messense/jieba-rs): the Mandarin TTS frontend (see [implementation notes](docs/implementation-notes.md#mandarin-text-frontend-zh-tts-frontend)).

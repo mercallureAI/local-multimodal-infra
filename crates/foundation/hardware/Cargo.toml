@@ -6,5 +6,6 @@ publish.workspace = true
 
 [dependencies]
 chrono.workspace = true
+libloading.workspace = true
 local-core.workspace = true
 sysinfo.workspace = true

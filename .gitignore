@@ -8,3 +8,5 @@ __pycache__/
 .pytest_cache/
 *.pdb
 *.rlib
+/.venv-ocr-export/
+/result*

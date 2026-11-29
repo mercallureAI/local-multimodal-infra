@@ -1,3 +1,5 @@
+# Dockerfile / Dockerfile.nvidia build the images with Nix (flake.nix) in
+# nixos/nix.
 x-proxy-build-args: &proxy-build-args
   HTTP_PROXY: ${HTTP_PROXY:-}
   HTTPS_PROXY: ${HTTPS_PROXY:-}
@@ -7,6 +9,8 @@ x-proxy-build-args: &proxy-build-args
   https_proxy: ${https_proxy:-}
   all_proxy: ${all_proxy:-}
   no_proxy: ${no_proxy:-}
+  # Extra Nix binary caches (space-separated URLs).
+  NIX_SUBSTITUTERS: ${NIX_SUBSTITUTERS:-}
 
 services:
   controller:
@@ -38,16 +42,14 @@ services:
       - "127.0.0.1:17892:17892"
 
   worker:
-    # The official ONNX Runtime CUDA 12 build targets Linux x86_64.
+    # The ONNX Runtime CUDA 13 build targets Linux x86_64.
     platform: linux/amd64
     build:
       context: .
       dockerfile: Dockerfile.nvidia
       network: host
-      args:
-        <<: *proxy-build-args
-        ORT_CUDA_VERSION: ${ORT_CUDA_VERSION:-12}
-    image: local-multimodal-infra:nvidia-cuda12
+      args: *proxy-build-args
+    image: local-multimodal-infra:nvidia-cuda13
     deploy:
       resources:
         reservations:

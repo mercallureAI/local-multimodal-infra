@@ -282,7 +282,8 @@ fn validate_deployment_config(root: &Path) -> Result<()> {
             return deployment_config_error(&path, format!("`{pointer}` must equal the supported value"));
         }
     }
-    for pointer in ["/source_provenance_reference/runtime_verifiable"] {
+    {
+        let pointer = "/source_provenance_reference/runtime_verifiable";
         if value.pointer(pointer).and_then(Value::as_bool) != Some(false) {
             return deployment_config_error(&path, format!("`{pointer}` must be false"));
         }
@@ -368,7 +369,10 @@ fn check_e_against_manifest(root: &Path, expected_sha256: &str, path: &Path) -> 
     if !canonical_target.starts_with(root) {
         return deployment_config_error(
             path,
-            format!("fixed integrity target escapes model root: {}", target.display()),
+            format!(
+                "fixed integrity target escapes model root: {}",
+                target.display()
+            ),
         );
     }
     let actual = fs::metadata(&canonical_target)

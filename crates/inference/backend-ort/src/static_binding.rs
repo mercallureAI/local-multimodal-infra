@@ -93,6 +93,9 @@ impl std::fmt::Debug for GraphRunOptions {
 #[derive(Debug)]
 pub struct StaticIoBinding {
     binding: IoBinding,
+    /// The KV store of a [`crate::SharedKvBinding`] this binding views
+    /// (`create_static_binding_on_kv`): dropped after `binding`.
+    _shared_store: Option<Arc<crate::shared_kv::KvStore>>,
     session: Arc<SharedSessionInner>,
     kv_shape: [usize; 4],
     fixed: Vec<FixedSlot>,
@@ -197,8 +200,11 @@ impl StaticIoBinding {
         Ok(())
     }
 
-    /// Saves a device copy of the whole KV cache under `key`.
+    /// Saves a device copy of the whole KV cache under `key`. Not for a
+    /// binding over another session's KV store
+    /// (`create_static_binding_on_kv`), which holds no views of its own.
     pub fn save_kv(&mut self, key: &str) -> Result<()> {
+        self.ensure_owns_kv()?;
         let _gate = crate::gpu_shared();
         let mut copies = Vec::with_capacity(self.kv_views.len());
         for view in &self.kv_views {
@@ -226,12 +232,22 @@ impl StaticIoBinding {
         else {
             return Ok(false);
         };
+        self.ensure_owns_kv()?;
         let _gate = crate::gpu_shared();
         for (copy, view) in copies.iter().zip(self.kv_views.iter_mut()) {
             let target: &mut DynTensor = view;
             copy.copy_into(target).map_err(map_ort_err)?;
         }
         Ok(true)
+    }
+
+    fn ensure_owns_kv(&self) -> Result<()> {
+        if self.kv_views.is_empty() {
+            return Err(InfraError::Backend(
+                "this static binding has no KV views of its own to save or restore".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Drops every saved KV cache.
@@ -374,6 +390,7 @@ impl OrtSession {
         Ok(StaticIoBinding {
             drop_gate: Default::default(),
             binding,
+            _shared_store: None,
             session: self.real.session.inner(),
             kv_shape,
             fixed,
@@ -385,6 +402,70 @@ impl OrtSession {
             graph_runs: Vec::new(),
             _allocator: allocator,
         })
+    }
+
+    /// A static binding (fixed inputs and outputs, CUDA graph runs) whose KV
+    /// tensors are the cache of `kv`, a shared KV binding of another session
+    /// of the same model on the same device: runs of this session and of
+    /// `kv`'s sessions update the same memory (one at a time, see
+    /// [`Self::share_kv_binding`]). The KV views are bound in place.
+    pub fn create_static_binding_on_kv(
+        &self,
+        kv: &crate::SharedKvBinding,
+        fixed_inputs: &[FixedTensorSpec],
+        fixed_outputs: &[FixedTensorSpec],
+    ) -> Result<StaticIoBinding> {
+        let store = Arc::clone(&kv.store);
+        if store.device != (self.provider, self.device_id) || self.whole_session_cpu_fallback_used()
+        {
+            return Err(InfraError::Backend(format!(
+                "shared KV cache lives on {:?}; this session runs on {:?} {:?}",
+                store.device, self.provider, self.device_id
+            )));
+        }
+        let mut binding =
+            self.create_static_binding(&[], [1, 1, 1, 1], fixed_inputs, fixed_outputs)?;
+        let metadata = self.metadata();
+        for (pair, owner, shape, element) in &store.layers {
+            let input = metadata
+                .inputs
+                .iter()
+                .find(|input| input.name == pair.past_input)
+                .ok_or_else(|| {
+                    InfraError::Backend(format!(
+                        "KV input `{}` is not a graph input",
+                        pair.past_input
+                    ))
+                })?;
+            if input.element_type != *element {
+                return Err(InfraError::Backend(format!(
+                    "shared KV cache `{}` is {element:?}; this session expects {:?}",
+                    pair.past_input, input.element_type
+                )));
+            }
+            let bytes = shape.iter().product::<usize>()
+                * crate::shared_initializers::element_size(*element)
+                    .expect("cache element is F16 or F32");
+            let past =
+                crate::shared_initializers::device_view(owner, shape, bytes, &pair.past_input)?;
+            binding
+                .binding
+                .bind_input(pair.past_input.as_str(), &past)
+                .map_err(map_ort_err)?;
+            let present =
+                crate::shared_initializers::device_view(owner, shape, bytes, &pair.present_output)?;
+            binding
+                .binding
+                .bind_output(pair.present_output.as_str(), present)
+                .map_err(map_ort_err)?;
+        }
+        binding.kv_shape = store
+            .layers
+            .first()
+            .map(|layer| layer.2)
+            .unwrap_or([1, 1, 1, 1]);
+        binding._shared_store = Some(store);
+        Ok(binding)
     }
 
     /// Runs with `host_inputs` bound (any shapes) and the fixed inputs not
@@ -544,6 +625,7 @@ fn new_tensor(allocator: &Allocator, spec: &FixedTensorSpec) -> Result<DynTensor
         TensorElement::F16 => Tensor::<f16>::new(allocator, shape).map(|t| t.upcast()),
         TensorElement::I64 => Tensor::<i64>::new(allocator, shape).map(|t| t.upcast()),
         TensorElement::I32 => Tensor::<i32>::new(allocator, shape).map(|t| t.upcast()),
+        TensorElement::Bool => Tensor::<bool>::new(allocator, shape).map(|t| t.upcast()),
         other => {
             return Err(InfraError::Backend(format!(
                 "fixed tensor `{}` element {other:?} is not supported",
@@ -714,6 +796,7 @@ fn fill_staging(
         (TensorElement::F16, OrtTensorData::F16(source)) => fill!(f16, source),
         (TensorElement::I64, OrtTensorData::I64(source)) => fill!(i64, source),
         (TensorElement::I32, OrtTensorData::I32(source)) => fill!(i32, source),
+        (TensorElement::Bool, OrtTensorData::Bool(source)) => fill!(bool, source),
         (element, data) => Err(InfraError::Backend(format!(
             "fixed input `{}` is {element:?}, got {:?}",
             spec.name,

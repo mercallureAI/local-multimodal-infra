@@ -254,7 +254,7 @@ fn parse_coco_yaml_labels_str(contents: &str) -> Result<Vec<String>> {
         .map_err(|e| InfraError::Adapter(format!("parse YOLO coco.yaml labels: {e}")))?;
     let names = yaml
         .as_mapping()
-        .and_then(|mapping| mapping.get(&Value::String("names".to_string())))
+        .and_then(|mapping| mapping.get(Value::String("names".to_string())))
         .ok_or_else(|| InfraError::Adapter("YOLO coco.yaml does not contain names".to_string()))?;
 
     let labels = if let Some(sequence) = names.as_sequence() {

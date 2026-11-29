@@ -1492,3 +1492,104 @@ async fn moderations_combine_text_images_and_the_text_in_images() {
         .any(|(task, image)| task.kind == TaskKind::OcrLines
             && image.as_deref().is_some_and(|b| b.starts_with(b"\x89PNG"))));
 }
+
+#[test]
+fn ocr_task_uploads_group_into_documents() {
+    let slot = |name: &str| TaskUploadSlot {
+        slot: name.to_string(),
+        file_name: format!("{name}.png"),
+        mime: Some("image/png".to_string()),
+        role: Some("image".to_string()),
+        required: true,
+        upload_url: String::new(),
+        asset_uri: None,
+        expires_at: chrono::Utc::now(),
+        uploaded: true,
+        path: None,
+        uploaded_at: None,
+    };
+    let pages = [slot("a"), slot("b"), slot("c")];
+    let names = |docs: Vec<Vec<&TaskUploadSlot>>| {
+        docs.into_iter()
+            .map(|doc| doc.into_iter().map(|s| s.slot.clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let params = |value: serde_json::Value| -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    };
+    // Default: one document of every upload, in order.
+    assert_eq!(
+        names(ocr_task_documents(&pages, &BTreeMap::new()).unwrap()),
+        [vec!["a", "b", "c"]]
+    );
+    // A document per upload.
+    assert_eq!(
+        names(ocr_task_documents(&pages, &params(serde_json::json!({"mode": "pages"}))).unwrap()),
+        [vec!["a"], vec!["b"], vec!["c"]]
+    );
+    // Explicit documents by index, slot or file name.
+    assert_eq!(
+        names(
+            ocr_task_documents(
+                &pages,
+                &params(serde_json::json!({"documents": [[0, "b"], ["c.png"]]}))
+            )
+            .unwrap()
+        ),
+        [vec!["a", "b"], vec!["c"]]
+    );
+    for bad in [
+        serde_json::json!({"documents": [[3]]}),
+        serde_json::json!({"documents": [[]]}),
+        serde_json::json!({"documents": []}),
+        serde_json::json!({"mode": "book"}),
+        // `c` is uploaded but in no document.
+        serde_json::json!({"documents": [[0, 1]]}),
+    ] {
+        assert!(
+            ocr_task_documents(&pages, &params(bad.clone())).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn ocr_task_document_indices_count_every_file() {
+    let slot = |name: &str, uploaded: bool| TaskUploadSlot {
+        slot: name.to_string(),
+        file_name: format!("{name}.png"),
+        mime: Some("image/png".to_string()),
+        role: Some("image".to_string()),
+        required: false,
+        upload_url: String::new(),
+        asset_uri: None,
+        expires_at: chrono::Utc::now(),
+        uploaded,
+        path: None,
+        uploaded_at: None,
+    };
+    // `b` was never uploaded: index 2 is still `c`, and index 1 is an error.
+    let slots = [slot("a", true), slot("b", false), slot("c", true)];
+    let params = |value: serde_json::Value| -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    };
+    let docs = ocr_task_documents(
+        &slots,
+        &params(serde_json::json!({"documents": [[0], [2]]})),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|doc| doc.into_iter().map(|s| s.slot.clone()).collect::<Vec<_>>())
+    .collect::<Vec<_>>();
+    assert_eq!(docs, [vec!["a"], vec!["c"]]);
+    assert!(ocr_task_documents(
+        &slots,
+        &params(serde_json::json!({"documents": [[0, 1], [2]]}))
+    )
+    .is_err());
+    // Without `documents`, only the uploaded files.
+    assert_eq!(
+        ocr_task_documents(&slots, &BTreeMap::new()).unwrap()[0].len(),
+        2
+    );
+}

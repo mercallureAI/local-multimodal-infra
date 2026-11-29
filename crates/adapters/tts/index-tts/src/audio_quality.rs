@@ -272,6 +272,7 @@ fn frame_stats(frame: &[i16]) -> FrameStats {
     FrameStats { rms, occupied }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quality_error(
     reason: &str,
     samples: usize,

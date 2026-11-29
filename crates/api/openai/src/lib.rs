@@ -24,6 +24,8 @@ pub use moderation::{ModerationRequest, ModerationResponse};
 /// Largest `/v1/moderations` body (base64 images included).
 const MODERATION_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+// async_trait marks the generated methods #[must_use] on a must_use future.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait OpenAiApi: Send + Sync + 'static {
     async fn list_models(&self) -> Result<Vec<ModelSpec>>;
@@ -512,6 +514,7 @@ mod tests {
                 TaskKind::ChatComplete => chat_output(),
                 TaskKind::OcrRecognize => InferenceOutput::OcrText {
                     text: "ok".to_string(),
+                    documents: Vec::new(),
                 },
                 TaskKind::OcrLines => InferenceOutput::OcrLines { lines: Vec::new() },
                 TaskKind::TextModerate => InferenceOutput::TextModerations {

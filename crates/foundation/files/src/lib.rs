@@ -330,7 +330,7 @@ impl AssetsStore {
                     record.path.contains(needle) || record.uri.contains(needle)
                 })
         });
-        assets.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        assets.sort_by_key(|asset| std::cmp::Reverse(asset.created_at));
         Ok(AssetListResponse { assets })
     }
 

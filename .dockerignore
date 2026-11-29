@@ -1,6 +1,8 @@
 .git/
 .pa/
 target/
+.venv*/
+result*
 workdir/
 docs/init/
 .env

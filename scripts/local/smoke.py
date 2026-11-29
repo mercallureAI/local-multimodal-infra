@@ -35,7 +35,7 @@ PORTS = (17890, 17891, 17892)
 ASSET_DIR = repo_root() / "scripts" / "assets"
 DEFAULT_YOLO_IMAGE = ASSET_DIR / "yolo-input.jpg"
 DEFAULT_OCR_IMAGE = ASSET_DIR / "ocr-input.png"
-OCR_MODEL_ID = "unlimited-ocr-onnx"
+OCR_MODEL_ID = "unlimited-ocr-2-onnx"
 PPOCR_MODEL_ID = "ppocrv5-mobile-onnx"
 PPOCR_REQUIRED = ["ppocrv5_det.onnx", "ppocrv5_rec.onnx", "ppocrv5_dict.txt"]
 DEFAULT_PPOCR_IMAGE = ASSET_DIR / "ppocr-input.png"
@@ -424,7 +424,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             "indextts_asr,embedding,rerank,text,chat,mcp_standard. "
             "rpc expands to legacy JSON-RPC coverage on /rpc/admin and /rpc/infer. "
             "mcp expands to standard MCP SDK coverage on /mcp/admin and /mcp/infer. "
-            "all runs both groups. ocr runs Unlimited-OCR (needs <model_dir>/unlimited-ocr-onnx and CUDA)."
+            "all runs both groups. ocr runs Unlimited-OCR-2 (needs <model_dir>/unlimited-ocr-2-onnx and CUDA)."
         ),
     )
     parser.add_argument("--skip-yolo", action="store_true")
@@ -1115,8 +1115,58 @@ def run_ocr(model_dir: Path, image: Path, data_dir: Path, timestamp: str, timeou
     )
     assert_rpc_success(status, direct, "legacy RPC ocr_recognize")
     direct_text = validate_ocr_output(direct.get("result"), "legacy RPC ocr_recognize")
-    save_json(out, {"input_image": str(image), "task": payload, "direct": direct})
-    print(f"[smoke] ocr generic={len(generic_text)} chars direct={len(direct_text)} chars saved {out}")
+
+    # Two uploads in `pages` mode: two documents, decoded in parallel.
+    create = rpc_create_task(
+        {
+            "task_kind": "ocr.recognize",
+            "model": OCR_MODEL_ID,
+            "files": [
+                {"name": f"page{n}{image.suffix}", "mime": content_type, "role": "image", "required": True}
+                for n in (1, 2)
+            ],
+            "params": {"mode": "pages"},
+        },
+        f"smoke-ocr-pages-create-{timestamp}",
+        timeout,
+    )
+    for upload in create.get("uploads") or []:
+        upload_file(upload["upload_url"], image, content_type, timeout)
+    pages = rpc_start_task(create["task_id"], f"smoke-ocr-pages-start-{timestamp}", timeout)
+    if pages.get("state") != "succeeded":
+        raise SmokeError(f"OCR generic task in pages mode did not succeed: {pages}")
+    validate_ocr_documents(pages.get("output"), [1, 1], "OCR generic task (mode pages)")
+
+    # One document of two pages over legacy RPC `documents`.
+    page = {"path": str(image), "mime": content_type}
+    status, document = rpc_infer(
+        "ocr_recognize",
+        {"model": OCR_MODEL_ID, "documents": [[page, page]]},
+        f"smoke-ocr-document-{timestamp}",
+        timeout,
+    )
+    assert_rpc_success(status, document, "legacy RPC ocr_recognize documents")
+    validate_ocr_documents(document.get("result"), [2], "legacy RPC ocr_recognize documents")
+
+    # vision_mode: a one-page document is read with gundam tiles in auto mode,
+    # whole in base mode.
+    modes = {}
+    for mode in ("auto", "base"):
+        status, result = rpc_infer(
+            "ocr_recognize",
+            {"model": OCR_MODEL_ID, "images": [page], "vision_mode": mode},
+            f"smoke-ocr-vision-{mode}-{timestamp}",
+            timeout,
+        )
+        assert_rpc_success(status, result, f"legacy RPC ocr_recognize vision_mode {mode}")
+        validate_ocr_documents(result.get("result"), [1], f"legacy RPC ocr_recognize vision_mode {mode}")
+        modes[mode] = result["result"]["documents"][0].get("vision_mode")
+    if modes != {"auto": "gundam", "base": "base"}:
+        raise SmokeError(f"OCR vision_mode: expected auto -> gundam and base -> base, got {modes}")
+    save_json(out, {"input_image": str(image), "task": payload, "direct": direct, "pages": pages,
+                    "document": document, "vision_modes": modes})
+    print(f"[smoke] ocr generic={len(generic_text)} chars direct={len(direct_text)} chars, "
+          f"pages mode 2 documents, 2-page document, vision_mode auto/base ok; saved {out}")
 
 
 def run_ppocr(model_dir: Path, data_dir: Path, timestamp: str, timeout: float) -> None:
@@ -1335,6 +1385,21 @@ def validate_ocr_output(output: object, label: str) -> str:
     if missing:
         raise SmokeError(f"{label} text misses {missing!r}: {text!r}")
     return text
+
+
+def validate_ocr_documents(output: object, pages: list[int], label: str) -> None:
+    """`documents` with these page counts, each page holding the expected text."""
+    validate_ocr_output(output, label)
+    documents = output.get("documents") if isinstance(output, dict) else None
+    if not isinstance(documents, list) or [len(doc.get("pages") or []) for doc in documents] != pages:
+        raise SmokeError(f"{label}: expected documents with {pages} pages, got {documents}")
+    for doc in documents:
+        for text in doc["pages"]:
+            missing = [expected for expected in OCR_EXPECTED_TEXT if expected not in text]
+            if missing:
+                raise SmokeError(f"{label}: a page misses {missing!r}: {text!r}")
+        if doc.get("finish_reason") != "stop":
+            raise SmokeError(f"{label}: a document did not finish: {doc}")
 
 
 def run_sensevoice_asr(

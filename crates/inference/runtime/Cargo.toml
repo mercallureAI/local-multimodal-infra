@@ -82,6 +82,7 @@ local-adapter-qwen3guard = { workspace = true, optional = true }
 local-adapter-nsfw-vit = { workspace = true, optional = true }
 local-backend-ort.workspace = true
 local-core.workspace = true
+local-hardware.workspace = true
 local-error.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -2,14 +2,16 @@ use async_trait::async_trait;
 use axum::{extract::State, routing::post, Json, Router};
 use local_core::{
     AssetSignRequest, AssetSignResponse, CreateTaskRequest, FileRef, GenericTaskResult,
-    InferenceInput, InferenceOutput, InferenceTask, StartTaskRequest, TaskKind, TaskStatus,
-    WaitTaskRequest,
+    InferenceInput, InferenceOutput, InferenceTask, OcrDocument, OcrMode, OcrVisionMode,
+    StartTaskRequest, TaskKind, TaskStatus, WaitTaskRequest,
 };
 use local_error::{InfraError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+// async_trait marks the generated methods #[must_use] on a must_use future.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait InferenceApi: Send + Sync + 'static {
     async fn dispatch(&self, task: InferenceTask) -> Result<InferenceOutput>;
@@ -223,11 +225,17 @@ fn task_from_method(method: &str, params: &Value) -> Result<InferenceTask> {
             ))
         }
         "ocr_recognize" => {
-            let image = file_ref(params.get("image").unwrap_or(params))?;
+            let (image, documents) = ocr_documents(params)?;
+            let vision_mode =
+                OcrVisionMode::parse(params.get("vision_mode")).map_err(InfraError::BadRequest)?;
             Ok(InferenceTask::new(
                 TaskKind::OcrRecognize,
                 model_id,
-                InferenceInput::OcrRecognize { image },
+                InferenceInput::OcrRecognize {
+                    image,
+                    documents,
+                    vision_mode,
+                },
             ))
         }
         "tts_synthesize" => {
@@ -338,6 +346,68 @@ fn file_ref(value: &Value) -> Result<FileRef> {
     serde_json::from_value(value.clone()).map_err(InfraError::from)
 }
 
+/// `ocr_recognize` params: `documents` (each a list of pages, or
+/// `{"pages": [...]}`), else `images` grouped by `mode` (`document`: one
+/// document, `pages`: a document per page), else one `image` (or the params
+/// themselves as the file).
+fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> {
+    // A null field is not given (clients serialize None as null).
+    let field = |key: &str| params.get(key).filter(|value| !value.is_null());
+    let given = ["documents", "images", "image"]
+        .into_iter()
+        .filter(|key| field(key).is_some())
+        .collect::<Vec<_>>();
+    if given.len() > 1 {
+        return Err(InfraError::BadRequest(format!(
+            "ocr_recognize takes one of documents, images or image, not {}",
+            given.join(" and ")
+        )));
+    }
+    let pages = |value: &Value, what: &str| -> Result<Vec<FileRef>> {
+        value
+            .as_array()
+            .ok_or_else(|| {
+                InfraError::BadRequest(format!("ocr_recognize {what} must be an array"))
+            })?
+            .iter()
+            .map(file_ref)
+            .collect()
+    };
+    if let Some(documents) = field("documents") {
+        let documents = documents
+            .as_array()
+            .ok_or_else(|| {
+                InfraError::BadRequest("ocr_recognize documents must be an array".to_string())
+            })?
+            .iter()
+            .map(|doc| {
+                let list = doc.get("pages").unwrap_or(doc);
+                pages(list, "document pages").map(|pages| OcrDocument { pages })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if documents.is_empty() || documents.iter().any(|doc| doc.pages.is_empty()) {
+            return Err(InfraError::BadRequest(
+                "ocr_recognize documents need at least one page each".to_string(),
+            ));
+        }
+        return Ok((None, documents));
+    }
+    if let Some(images) = field("images") {
+        let mode = OcrMode::parse(params.get("mode")).map_err(InfraError::BadRequest)?;
+        let documents = mode.group(pages(images, "images")?);
+        if documents.is_empty() {
+            return Err(InfraError::BadRequest(
+                "ocr_recognize images is empty".to_string(),
+            ));
+        }
+        return Ok((None, documents));
+    }
+    Ok((
+        Some(file_ref(field("image").unwrap_or(params))?),
+        Vec::new(),
+    ))
+}
+
 fn optional_file_ref(value: Option<&Value>) -> Result<Option<FileRef>> {
     value.map(file_ref).transpose()
 }
@@ -405,6 +475,7 @@ mod tests {
                 },
                 TaskKind::OcrRecognize => InferenceOutput::OcrText {
                     text: "ok".to_string(),
+                    documents: Vec::new(),
                 },
                 TaskKind::OcrLines => InferenceOutput::OcrLines { lines: Vec::new() },
                 TaskKind::TextModerate => InferenceOutput::TextModerations {
@@ -529,7 +600,7 @@ mod tests {
                     .uri("/rpc/infer")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":1,"method":"ocr_recognize","params":{"model":"unlimited-ocr-onnx","image":{"path":"./page.png","mime":"image/png"}}}"#,
+                        r#"{"jsonrpc":"2.0","id":1,"method":"ocr_recognize","params":{"model":"unlimited-ocr-2-onnx","image":{"path":"./page.png","mime":"image/png"}}}"#,
                     ))
                     .expect("request"),
             )
@@ -547,17 +618,68 @@ mod tests {
         let tasks = service.tasks.lock().expect("tasks lock");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].kind, TaskKind::OcrRecognize);
-        assert_eq!(tasks[0].model_id.as_deref(), Some("unlimited-ocr-onnx"));
+        assert_eq!(tasks[0].model_id.as_deref(), Some("unlimited-ocr-2-onnx"));
         match &tasks[0].input {
-            InferenceInput::OcrRecognize { image } => {
+            InferenceInput::OcrRecognize {
+                image: Some(image),
+                documents,
+                ..
+            } => {
                 assert_eq!(
                     image.path.as_deref(),
                     Some(std::path::Path::new("./page.png"))
                 );
                 assert_eq!(image.mime.as_deref(), Some("image/png"));
+                assert!(documents.is_empty());
             }
             other => panic!("unexpected input: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ocr_recognize_params_group_pages() {
+        let page = |path: &str| json!({ "path": path });
+        let paths = |doc: &OcrDocument| {
+            doc.pages
+                .iter()
+                .map(|p| p.path.as_ref().unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        // One document of every image (the default mode).
+        let (image, docs) =
+            ocr_documents(&json!({ "images": [page("a.png"), page("b.png")] })).unwrap();
+        assert!(image.is_none());
+        assert_eq!(docs.len(), 1);
+        assert_eq!(paths(&docs[0]), ["a.png", "b.png"]);
+        // A document per page.
+        let (_, docs) =
+            ocr_documents(&json!({ "images": [page("a.png"), page("b.png")], "mode": "pages" }))
+                .unwrap();
+        assert_eq!(
+            docs.iter().map(paths).collect::<Vec<_>>(),
+            [["a.png"], ["b.png"]]
+        );
+        // Explicit documents, as lists or {pages}.
+        let (_, docs) = ocr_documents(&json!({
+            "documents": [[page("a.png"), page("b.png")], { "pages": [page("c.png")] }]
+        }))
+        .unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(paths(&docs[1]), ["c.png"]);
+        assert!(ocr_documents(&json!({ "documents": [[]] })).is_err());
+        assert!(ocr_documents(&json!({ "images": [page("a.png")], "mode": "x" })).is_err());
+        // One of documents, images or image.
+        assert!(
+            ocr_documents(&json!({ "image": page("a.png"), "images": [page("b.png")] })).is_err()
+        );
+        // A null field is not given.
+        assert!(ocr_documents(&json!({ "image": null, "images": [page("b.png")] })).is_ok());
+        let (_, docs) =
+            ocr_documents(&json!({ "documents": null, "images": [page("b.png")] })).unwrap();
+        assert_eq!(docs.len(), 1);
+        let (image, docs) =
+            ocr_documents(&json!({ "images": null, "image": page("c.png") })).unwrap();
+        assert!(image.is_some() && docs.is_empty());
     }
 
     #[tokio::test]

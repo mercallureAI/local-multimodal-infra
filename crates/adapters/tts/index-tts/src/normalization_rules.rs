@@ -127,7 +127,7 @@ pub(crate) fn normalize_chinese_tn(text: &str) -> String {
             out.push_str(&chinese_number_like(&digits));
             i = end;
         } else if chars[i] == '+' && i > 0 && chars.get(i - 1).is_some_and(|c| c.is_ascii_digit()) {
-            out.push_str("加");
+            out.push('加');
             i += 1;
         } else {
             out.push(chars[i]);
@@ -511,7 +511,7 @@ pub(crate) fn chinese_cardinal(n: u32) -> String {
             .to_string(),
         11..=19 => format!(
             "十{}",
-            if n % 10 == 0 {
+            if n.is_multiple_of(10) {
                 "".to_string()
             } else {
                 chinese_cardinal(n % 10)
@@ -599,7 +599,7 @@ pub(crate) fn english_small_number(n: u32) -> String {
     match n {
         0..=19 => SMALL[n as usize].to_string(),
         20..=99 => {
-            if n % 10 == 0 {
+            if n.is_multiple_of(10) {
                 TENS[(n / 10) as usize].to_string()
             } else {
                 format!("{} {}", TENS[(n / 10) as usize], SMALL[(n % 10) as usize])

@@ -21,7 +21,7 @@ YOLO_MODEL_ID = "yolo11n.onnx"
 SENSEVOICE_ASR_MODEL_ID = "sensevoice-small-onnx"
 INDEXTTS_MODEL_ID = "indextts-1.5-onnx"
 EMBEDDING_MODEL_ID = "multilingual-e5-small-onnx"
-OCR_MODEL_ID = "unlimited-ocr-onnx"
+OCR_MODEL_ID = "unlimited-ocr-2-onnx"
 # Text of scripts/assets/ocr-input.png that the OCR result must contain.
 OCR_EXPECTED_TEXT = ("Local Multimodal Infra", "OCR smoke test", "2026-0042", "1,280.50")
 # Errors that mean OCR cannot run here rather than that it is broken: an int8
@@ -444,7 +444,31 @@ async def generic_ocr_recognize(session: Any, image: Path | None, timeout: float
         return skipped(f"OCR cannot run on this worker: {wait.get('error')}")
     validate_task_output(wait, "ocr_text", "MCP generic ocr.recognize")
     text = ocr_text(wait.get("output"), "MCP generic ocr.recognize")
-    return {"status": "passed", "input_image": str(image), "text": text, "create_task": create, "start_task": start, "wait_task": wait, "get_task": get}
+
+    # Two pages as one document and as two parallel documents (run_task).
+    label = "MCP generic ocr.recognize documents"
+    files = [{"name": f"page{n}{image.suffix}", "mime": image_mime(image), "role": "image", "required": True} for n in (1, 2)]
+    create_docs = await call_tool_checked(
+        session,
+        "create_task",
+        {"task_kind": "ocr.recognize", "model": OCR_MODEL_ID, "files": files, "params": {"documents": [[0, 1], [1]]}},
+    )
+    for upload in create_docs.get("uploads") or []:
+        upload_file(upload["upload_url"], image, image_mime(image), timeout)
+    docs_task = require_task_id(create_docs, label)
+    await call_tool_checked(session, "start_task", {"task_id": docs_task, "wait": False})
+    docs_wait = await call_tool_checked(session, "wait_task", {"task_id": docs_task, "timeout_sec": int(timeout)})
+    validate_task_output(docs_wait, "ocr_text", label)
+    documents = (docs_wait.get("output") or {}).get("documents") or []
+    if [len(doc.get("pages") or []) for doc in documents] != [2, 1]:
+        raise RuntimeError(f"{label}: expected documents of 2 and 1 pages, got {documents}")
+    for doc in documents:
+        for page in doc["pages"]:
+            missing = [expected for expected in OCR_EXPECTED_TEXT if expected not in page]
+            if missing:
+                raise RuntimeError(f"{label}: a page misses {missing!r}: {page!r}")
+    return {"status": "passed", "input_image": str(image), "text": text, "create_task": create, "start_task": start,
+            "wait_task": wait, "get_task": get, "documents_task": docs_wait}
 
 
 def ocr_text(payload: Any, label: str) -> str:

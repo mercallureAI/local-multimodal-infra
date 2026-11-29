@@ -939,7 +939,9 @@ impl Input {
             self.odd_byte = data.pop();
         }
         self.pending.extend(
-            data.chunks_exact(2)
+            data.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
         );
         let keep = SPEECH_PAD_MS * INPUT_RATE as usize / 1000 + 2 * WINDOW;
@@ -3651,8 +3653,7 @@ mod tests {
         }
         let last = events(&mut out)
             .into_iter()
-            .filter(|e| e["type"] == "input.transcript")
-            .last()
+            .rfind(|e| e["type"] == "input.transcript")
             .unwrap();
         assert!(last["replaces"].is_u64(), "{last}");
     }
@@ -3981,8 +3982,7 @@ mod tests {
         }
         let last = events(&mut out)
             .into_iter()
-            .filter(|e| e["type"] == "input.transcript")
-            .last()
+            .rfind(|e| e["type"] == "input.transcript")
             .unwrap();
         assert_eq!(last["text"], "Alice: Jarvis明天天气怎么样");
         assert_eq!(last["speaker"], "Alice");
@@ -4024,8 +4024,7 @@ mod tests {
         }
         let last = events(&mut out)
             .into_iter()
-            .filter(|e| e["type"] == "input.transcript")
-            .last()
+            .rfind(|e| e["type"] == "input.transcript")
             .unwrap();
         assert_eq!(
             last["text"],
