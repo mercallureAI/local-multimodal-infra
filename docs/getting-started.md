@@ -24,20 +24,32 @@ Replace the placeholders in `.env`:
 | `LOCAL_MCP_INFER_TOKENS` | comma-separated inference tokens; empty = inference is unauthenticated |
 | `LOCAL_PUBLIC_BASE_URL` | the controller URL clients see, used in upload URLs |
 
+The images are built with Nix from `flake.nix` (no Dockerfiles), then run by
+Compose. `scripts/local/build_images.py` builds them and loads them into
+Docker; on a host without Nix it builds in the official `nixos/nix` container
+(the first build downloads a few GB into the Docker volume `lmi-nix-store`;
+`--substituters <cache URL>` adds a closer binary cache, and HTTP(S)_PROXY is
+passed through).
+
 CPU:
 
 ```bash
-docker compose up -d --build
+python3 -m scripts.local.build_images --image cpu
+docker compose up -d
 curl --fail http://127.0.0.1:17890/health
 ```
 
-NVIDIA GPU (Linux x86_64; NVIDIA driver for CUDA 12, NVIDIA Container Toolkit,
+NVIDIA GPU (Linux x86_64; NVIDIA driver for CUDA 13 (580+), NVIDIA Container Toolkit,
 Compose 2.30+). Only the worker gets the GPU; the controller is the CPU image:
 
 ```bash
-ORT_CUDA_VERSION=12 docker compose -f docker-compose-nvidia.yml up -d --build
-docker compose -f docker-compose-nvidia.yml exec worker nvidia-smi
+python3 -m scripts.local.build_images          # both images
+docker compose -f docker-compose-nvidia.yml up -d
 ```
+
+With Nix on the host the same images are `nix build .#image-cpu` /
+`.#image-cuda`; each result is a script that writes the image:
+`./result | docker load`.
 
 `/health` says the services are up, not that a model runs on the GPU: the
 worker's `lazy loading model` log line shows the providers a model uses.
@@ -87,21 +99,23 @@ an audio-only worker is `--no-default-features --features audio,cuda`.
 
 ### Nix (NixOS / Linux x86_64)
 
-`flake.nix` has two shells (nixpkgs pinned to the workstation's commit):
+`flake.nix` has two shells (nixpkgs pinned to the workstation's commit), the
+container images (above) and their parts (`.#onnxruntime-cuda`,
+`.#onnxruntime-cpu`, `.#services`, `.#worker-cuda`):
 
 ```bash
-nix develop              # Rust 1.99, Python 3.11 + uv, CUDA 12.8 + cuDNN 9.27 on LD_LIBRARY_PATH,
-                         # ONNX Runtime 1.31 put beside target/{release,debug}, ORT_DYLIB_PATH set
+nix develop              # Rust 1.99, Python 3.11 + uv, CUDA 13.0 + cuDNN 9.27 on LD_LIBRARY_PATH,
+                         # nvcc 13.0, ORT_DYLIB_PATH = the flake's ONNX Runtime 1.31 (CUDA 13)
 nix develop .#ocr-export # the same tools plus .venv-ocr-export (torch / onnxruntime-gpu CUDA 13
                          # wheels, scripts/local/requirements/unlimited-ocr-export.txt) for the
                          # Unlimited-OCR export and parity scripts; reinstalled when the file changes
 ```
 
-The ONNX Runtime download cache is `~/.cache/local-multimodal-infra/ort-cache`
-(`LMI_ORT_CACHE`), shared by every worktree. When the release archive cannot be
-downloaded, `fetch_onnxruntime` accepts the three Linux CUDA libraries unpacked
-in `<cache>/onnxruntime-linux-x64-gpu_cuda12-1.31.0/` and checks each one's
-SHA-256. In a fresh worktree, `git add flake.nix flake.lock` first: flakes only
+`fetch_onnxruntime` (for builds outside Nix, e.g. Windows) keeps its download
+cache in `target/ort-cache` (or `--cache`); when the NuGet package cannot be
+downloaded it accepts the libraries unpacked in
+`<cache>/microsoft.ml.onnxruntime.gpu.linux.1.31.0/` (or `--from-dir`) and
+checks each one's SHA-256. In a fresh worktree, `git add flake.nix flake.lock` first: flakes only
 see tracked files.
 
 ## Checking a deployment

@@ -88,15 +88,17 @@ fallback and overriding a model's config: [models](docs/models/README.md).
 ```bash
 cp .env.example .env    # replace the placeholder tokens
 
-docker compose up -d --build                                                    # CPU
-ORT_CUDA_VERSION=12 docker compose -f docker-compose-nvidia.yml up -d --build   # or NVIDIA GPU
+python3 -m scripts.local.build_images --image cpu && docker compose up -d          # CPU
+python3 -m scripts.local.build_images && docker compose -f docker-compose-nvidia.yml up -d   # or NVIDIA GPU
 
 curl --fail http://127.0.0.1:17890/health
 ```
 
-The NVIDIA stack needs Linux x86_64, a driver for CUDA 12, the NVIDIA
-Container Toolkit and Compose 2.30+; only the worker gets the GPU (a CUDA 12.8
-+ cuDNN image), the controller is the CPU image. Models are not baked into the
+The NVIDIA stack needs Linux x86_64, a driver for CUDA 13 (580+), the NVIDIA
+Container Toolkit and Compose 2.30+; only the worker gets the GPU (CUDA 13.0 +
+cuDNN 9), the controller is the CPU image. The images are built with Nix
+(`flake.nix`, no Dockerfiles); without Nix on the host, `build_images` builds
+them in the official `nixos/nix` container. Models are not baked into the
 images; they live in `./workdir/models`.
 
 Download a model:
@@ -211,8 +213,9 @@ application (a desktop client, say) as path or git dependencies:
 ## GPU and ONNX Runtime
 
 - The official ONNX Runtime 1.31.0, loaded at run time (ort `load-dynamic`),
-  so building needs none. The Docker images ship it: the CPU build, and the
-  CUDA 12 build in the GPU image (CUDA 12.8 + cuDNN).
+  so building needs none. The images ship it (from the official NuGet packages,
+  pinned by Nix): the CPU build, and the CUDA 13 build in the GPU image (CUDA
+  13.0 + cuDNN 9).
 - From source (Rust 1.92+): a GPU build needs `--features cuda`, without it
   every model runs on the CPU; `fetch_onnxruntime` then puts the
   SHA-256-checked ONNX Runtime beside the binaries:
@@ -223,7 +226,8 @@ application (a desktop client, say) as path or git dependencies:
   ```
 
 - The worker loads `ORT_DYLIB_PATH` if set, else the ONNX Runtime beside it.
-  On Windows put a CUDA 12.8+ runtime (cudart, cuBLAS) and cuDNN 9 on PATH,
+  On Windows put a CUDA 13 runtime (cudart, cuBLAS, cuRAND) and cuDNN 9 for
+  CUDA 13 on PATH,
   and never let it pick up `C:\Windows\System32\onnxruntime.dll`.
 - `/health` says the services are up; the providers a model really uses are
   in the worker's `lazy loading model` log line.

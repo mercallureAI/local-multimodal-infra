@@ -9,4 +9,4 @@ __pycache__/
 *.pdb
 *.rlib
 /.venv-ocr-export/
-/result
+/result*

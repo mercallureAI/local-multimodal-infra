@@ -80,13 +80,13 @@
 ```bash
 cp .env.example .env    # 替换其中的占位 token
 
-docker compose up -d --build                                                    # CPU
-ORT_CUDA_VERSION=12 docker compose -f docker-compose-nvidia.yml up -d --build   # 或 NVIDIA GPU
+python3 -m scripts.local.build_images --image cpu && docker compose up -d          # CPU
+python3 -m scripts.local.build_images && docker compose -f docker-compose-nvidia.yml up -d   # 或 NVIDIA GPU
 
 curl --fail http://127.0.0.1:17890/health
 ```
 
-NVIDIA 版需要 Linux x86_64、支持 CUDA 12 的驱动、NVIDIA Container Toolkit 和 Compose 2.30+；只有 worker 使用 GPU（CUDA 12.8 + cuDNN 镜像），controller 用 CPU 镜像。模型不打进镜像，放在 `./workdir/models`。
+NVIDIA 版需要 Linux x86_64、支持 CUDA 13 的驱动（580 及以上）、NVIDIA Container Toolkit 和 Compose 2.30+；只有 worker 使用 GPU（CUDA 13.0 + cuDNN 9），controller 用 CPU 镜像。镜像用 Nix 构建（`flake.nix`，没有 Dockerfile）；宿主机没装 Nix 时，`build_images` 会在官方 `nixos/nix` 容器里构建。模型不打进镜像，放在 `./workdir/models`。
 
 下载一个模型：
 
@@ -164,7 +164,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 
 ## GPU 与 ONNX Runtime
 
-- 使用官方 ONNX Runtime 1.31.0，运行时动态加载（ort `load-dynamic`），编译时不需要它。Docker 镜像已内置：CPU 版，以及 GPU 版的 CUDA 12 构建（CUDA 12.8 + cuDNN 镜像）。
+- 使用官方 ONNX Runtime 1.31.0，运行时动态加载（ort `load-dynamic`），编译时不需要它。镜像已内置：CPU 版，以及 GPU 版的 CUDA 13 构建（CUDA 13.0 + cuDNN 9），均取自官方 NuGet 包，由 Nix 固定版本。
 - 源码构建（Rust 1.92+）：GPU 版必须加 `--features cuda`，否则所有模型都在 CPU 上运行；再用 `fetch_onnxruntime` 把校验过 SHA-256 的 ONNX Runtime 放到二进制旁边：
 
   ```bash
@@ -172,7 +172,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
   python -m scripts.local.fetch_onnxruntime      # CPU 版加 --cpu
   ```
 
-- worker 优先加载 `ORT_DYLIB_PATH`，否则加载二进制旁的 ONNX Runtime。Windows 上需要在 PATH 中提供 CUDA 12.8+ 运行时（cudart、cuBLAS）与 cuDNN 9，且不要让它加载 `C:\Windows\System32\onnxruntime.dll`。
+- worker 优先加载 `ORT_DYLIB_PATH`，否则加载二进制旁的 ONNX Runtime。Windows 上需要在 PATH 中提供 CUDA 13 运行时（cudart、cuBLAS、cuRAND）与 CUDA 13 版 cuDNN 9，且不要让它加载 `C:\Windows\System32\onnxruntime.dll`。
 - `/health` 只说明服务在运行；模型实际使用的 provider 见 worker 日志 `lazy loading model`。
 
 ## 文档

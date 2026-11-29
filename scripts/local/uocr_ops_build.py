@@ -5,10 +5,10 @@ op library (domain `local.uocr`, CUDA kernels). The export script builds it
 into the package; the adapter and the Python runtime register it on their
 sessions.
 
-Needs nvcc 12.x and a host compiler it supports (`nix develop .#ocr-export`
-sets NVCC and NVCC_CCBIN). The CUDA runtime is linked statically, so the
-library loads in the CUDA 12 runtime of the worker and in the CUDA 13
-onnxruntime-gpu wheel alike. ONNX Runtime's C/C++ API headers come from the
+Needs nvcc 13.x (12.x works too) and a host compiler it supports (both
+`nix develop` shells set NVCC and NVCC_CCBIN). The CUDA runtime is linked
+statically, so the library needs only the driver: it loads in the worker and
+in the onnxruntime-gpu wheel alike. ONNX Runtime's C/C++ API headers come from the
 official Microsoft.ML.OnnxRuntime NuGet package of the pinned version (its
 SHA-256 is checked; GitHub no longer serves the release archives).
 
@@ -74,7 +74,7 @@ def ort_headers(cache: Path, dest: Path) -> Path:
 def build(out: Path, cache: Path | None = None) -> Path:
     nvcc = os.environ.get("NVCC") or shutil.which("nvcc")
     if not nvcc:
-        raise SystemExit("[uocr_ops] nvcc not found: run in `nix develop .#ocr-export` or set NVCC")
+        raise SystemExit("[uocr_ops] nvcc not found: run in `nix develop` or set NVCC")
     source = repo_root() / SOURCE
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)

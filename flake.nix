@@ -1,5 +1,5 @@
 {
-  description = "local-multimodal-infra development shells (NixOS / Linux x86_64)";
+  description = "local-multimodal-infra: development shells and container images (Linux x86_64)";
 
   # Same nixpkgs commit as the workstation's NixOS config, so everything comes
   # from the local store or the binary cache.
@@ -15,10 +15,9 @@
       };
       lib = pkgs.lib;
 
-      # Runtime libraries of the pinned ONNX Runtime 1.31 CUDA 12 build
-      # (scripts/local/fetch_onnxruntime.py): CUDA 12.8 + cuDNN 9.27, the same
-      # versions as Dockerfile.nvidia.
-      cuda = pkgs.cudaPackages_12_8;
+      # CUDA 13.0 + cuDNN 9: the runtime libraries of the ONNX Runtime 1.31
+      # CUDA 13 build (built with CUDA 13.0).
+      cuda = pkgs.cudaPackages_13_0;
       cudaLibs = map lib.getLib [
         cuda.cuda_cudart
         cuda.libcublas
@@ -27,16 +26,119 @@
         cuda.cudnn
       ];
 
-      # nvcc 12.8 (with a gcc it supports) and the static CUDA runtime, for the
+      # nvcc 13.0 (with a gcc it supports) and the static CUDA runtime, for the
       # Unlimited-OCR custom op library (scripts/local/uocr_ops_build.py).
       cudaBuild = pkgs.symlinkJoin {
-        name = "lmi-cuda-12.8-build";
-        paths = [ cuda.cuda_nvcc cuda.cuda_cudart cuda.cccl ];
+        name = "lmi-cuda-13.0-build";
+        # cuda_crt: the crt/ headers, a package of their own since CUDA 13.
+        paths = [ cuda.cuda_nvcc cuda.cuda_crt cuda.cuda_cudart cuda.cccl ];
       };
 
       # libstdc++ / zlib for the prebuilt ONNX Runtime libraries and the pip
       # wheels: binaries built here use Nix's loader, which ignores nix-ld.
       hostLibs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
+
+      # The official ONNX Runtime 1.31.0 builds from their NuGet packages
+      # (GitHub no longer serves the release archives; the same pins as
+      # scripts/local/fetch_onnxruntime.py), patched to load Nix's libraries.
+      # The worker loads them at run time (ort `load-dynamic`).
+      ortVersion = "1.31.0";
+      ortNuget = { package, sha256, libs, cudaDeps ? false }: pkgs.stdenv.mkDerivation {
+        pname = lib.toLower package;
+        version = ortVersion;
+        src = pkgs.fetchurl {
+          url = "https://api.nuget.org/v3-flatcontainer/${lib.toLower package}/${ortVersion}/${lib.toLower package}.${ortVersion}.nupkg";
+          inherit sha256;
+        };
+        nativeBuildInputs = [ pkgs.unzip pkgs.autoPatchelfHook ];
+        buildInputs = [ pkgs.stdenv.cc.cc.lib ] ++ lib.optionals cudaDeps cudaLibs;
+        # The driver's library comes from the host (or the NVIDIA container
+        # runtime) at run time.
+        autoPatchelfIgnoreMissingDeps = [ "libcuda.so.1" ];
+        # cuDNN is loaded with dlopen: put it on the runpath too.
+        appendRunpaths = lib.optionals cudaDeps [ "${lib.getLib cuda.cudnn}/lib" ];
+        unpackPhase = "unzip -q $src 'runtimes/linux-x64/native/*'";
+        installPhase = ''
+          mkdir -p $out/lib
+          for lib in ${lib.concatStringsSep " " libs}; do
+            install -m755 runtimes/linux-x64/native/$lib $out/lib/
+          done
+          ln -s libonnxruntime.so $out/lib/libonnxruntime.so.1
+        '';
+      };
+      ortCpu = ortNuget {
+        package = "Microsoft.ML.OnnxRuntime";
+        sha256 = "7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b";
+        libs = [ "libonnxruntime.so" "libonnxruntime_providers_shared.so" ];
+      };
+      ortCuda = ortNuget {
+        package = "Microsoft.ML.OnnxRuntime.Gpu.Linux";
+        sha256 = "7cd256a2b6a0713a55bbb7f60b175ff004d462d56a07572a15a2ed07456514d7";
+        libs = [ "libonnxruntime.so" "libonnxruntime_providers_shared.so" "libonnxruntime_providers_cuda.so" ];
+        cudaDeps = true;
+      };
+
+      # The service binaries. ONNX Runtime is loaded at run time, so the
+      # build needs no CUDA; `cuda` only turns the provider on.
+      rustSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+      };
+      services = { cudaWorker }: pkgs.rustPlatform.buildRustPackage {
+        pname = if cudaWorker then "lmi-worker-cuda" else "lmi-services";
+        version = "0.1.0";
+        src = rustSrc;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [ "-p" "local-cli" "--bin" "worker" ]
+          ++ lib.optionals (!cudaWorker) [ "--bin" "controller" ];
+        buildFeatures = lib.optionals cudaWorker [ "cuda" ];
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        # nixpkgs has zstd-sys, onig_sys and libsqlite3-sys link the system
+        # libraries.
+        buildInputs = [ pkgs.zstd pkgs.oniguruma pkgs.sqlite ];
+        doCheck = false;
+      };
+      servicesCpu = services { cudaWorker = false; };
+      workerCuda = services { cudaWorker = true; };
+
+      # Container images, laid out as docker-compose*.yml expect: binaries in
+      # /usr/local/bin, specs in /app/configs, models mounted at
+      # /app/workdir. `nix build .#image-cpu && ./result | docker load`.
+      appFiles = bins: pkgs.runCommand "lmi-app-files" { } ''
+        mkdir -p $out/app/workdir/models $out/usr/local/bin
+        cp -r ${./configs} $out/app/configs
+        for bin in ${bins}/bin/*; do ln -s $bin $out/usr/local/bin/; done
+      '';
+      image = { tag, bins, ort, extraEnv ? [ ] }: pkgs.dockerTools.streamLayeredImage {
+        name = "local-multimodal-infra";
+        inherit tag;
+        contents = [ (appFiles bins) pkgs.cacert ];
+        fakeRootCommands = "mkdir -p tmp && chmod 1777 tmp";
+        config = {
+          WorkingDir = "/app";
+          Env = [
+            "ORT_DYLIB_PATH=${ort}/lib/libonnxruntime.so"
+            "RUST_LOG=info"
+            "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          ] ++ extraEnv;
+        };
+      };
+      imageCpu = image { tag = "local"; bins = servicesCpu; ort = ortCpu; };
+      # The NVIDIA container runtime mounts the driver's libraries
+      # (libcuda.so.1) into /usr/lib/x86_64-linux-gnu or /usr/lib64, or, with
+      # CDI on a NixOS host, into $NVIDIA_CTK_LIBCUDA_DIR, and writes an
+      # ld.so.cache that Nix's loader does not read: the worker starts
+      # through a wrapper that puts them on LD_LIBRARY_PATH.
+      workerCudaWrapped = pkgs.writeShellScriptBin "worker" ''
+        export LD_LIBRARY_PATH="''${NVIDIA_CTK_LIBCUDA_DIR:+$NVIDIA_CTK_LIBCUDA_DIR:}/usr/lib/x86_64-linux-gnu:/usr/lib64''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        exec ${workerCuda}/bin/worker "$@"
+      '';
+      imageCuda = image {
+        tag = "nvidia-cuda13";
+        bins = workerCudaWrapped;
+        ort = ortCuda;
+        extraEnv = [ "NVIDIA_DRIVER_CAPABILITIES=compute,utility" ];
+      };
 
       common = with pkgs; [
         rustc
@@ -51,30 +153,36 @@
         curl
       ];
 
-      # Puts the pinned ONNX Runtime beside target/{release,debug} once and
-      # points ORT_DYLIB_PATH at it (test binaries run from target/*/deps).
-      # The download cache is shared by all worktrees; when GitHub cannot
-      # serve the archive, an extracted copy in
-      # $LMI_ORT_CACHE/onnxruntime-linux-x64-gpu_cuda12-1.31.0/ is used
-      # (checked file by file, see fetch_onnxruntime.py).
+      # The pinned ONNX Runtime from the store (ORT_DYLIB_PATH; test binaries
+      # run from target/*/deps, so they need it too).
       ortHook = ''
         export LMI_ROOT="$PWD"
         export LMI_ORT_CACHE="''${LMI_ORT_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/local-multimodal-infra/ort-cache}"
-        if [ ! -e "$LMI_ROOT/target/release/libonnxruntime.so" ] || [ ! -e "$LMI_ROOT/target/debug/libonnxruntime.so" ]; then
-          echo "[lmi] fetching the pinned ONNX Runtime into target/{release,debug}"
-          python3 -m scripts.local.fetch_onnxruntime --cache "$LMI_ORT_CACHE" || echo "[lmi] fetch_onnxruntime failed; rerun it by hand"
-        fi
-        export ORT_DYLIB_PATH="$LMI_ROOT/target/release/libonnxruntime.so"
+        export ORT_DYLIB_PATH="${ortCuda}/lib/libonnxruntime.so"
       '';
     in
     {
+      packages.${system} = {
+        onnxruntime-cpu = ortCpu;
+        onnxruntime-cuda = ortCuda;
+        services = servicesCpu;
+        worker-cuda = workerCuda;
+        image-cpu = imageCpu;
+        image-cuda = imageCuda;
+        default = servicesCpu;
+      };
+
       devShells.${system} = {
         # Rust workspace, services, smoke harness and the Rust real-model
-        # tests on CUDA 12 (`cargo build --release --bins --features cuda`).
+        # tests on CUDA 13 (`cargo build --release --bins --features cuda`).
+        # It also has nvcc for scripts/local/uocr_ops_build.py.
         default = pkgs.mkShell {
           packages = common;
           shellHook = ''
             export LD_LIBRARY_PATH="/run/opengl-driver/lib:${lib.makeLibraryPath (hostLibs ++ cudaLibs)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export CUDA_HOME="${cudaBuild}"
+            export NVCC="${cudaBuild}/bin/nvcc"
+            export NVCC_CCBIN="${cuda.backendStdenv.cc}/bin/c++"
             ${ortHook}
             echo "[lmi] rust $(rustc --version | cut -d' ' -f2), ORT_DYLIB_PATH=$ORT_DYLIB_PATH"
           '';
@@ -82,8 +190,8 @@
 
         # Python export / parity tools for Unlimited-OCR (and the other
         # PyTorch exporters that fit the same pins). torch and onnxruntime-gpu
-        # are CUDA 13 wheels that bring their own CUDA libraries, so the
-        # CUDA 12 libraries of the default shell are left out here.
+        # are CUDA 13 wheels that bring their own CUDA libraries (cuDNN 9.15
+        # there), so the libraries of the default shell are left out here.
         ocr-export = pkgs.mkShell {
           packages = common;
           shellHook = ''

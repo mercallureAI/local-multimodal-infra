@@ -4,9 +4,9 @@
 
 This MVP intentionally implements only the ORT backend seam. Candle, Python, C++, sidecar, and external-process alternatives are not implemented. If a path would require a non-ORT backend it must return `Unsupported`, `NeedUserConfirmation`, or `NeedImplementation`.
 
-ONNX Runtime is loaded at run time (the `ort` crate's `load-dynamic` feature), so building and checking need no ONNX Runtime at all. The worker loads the library named by `ORT_DYLIB_PATH`, else `onnxruntime.dll` / `libonnxruntime.so` beside its executable, else from the library search path. The supported runtime is the official ONNX Runtime **1.31.0** (the `ort` 2.0.0-rc.14 bindings request C API 24, which newer runtimes keep serving; every session is built in one process-wide `Environment`, `backend-ort`'s `ort_environment`): the CPU Dockerfile installs the official CPU build and `Dockerfile.nvidia` the official CUDA 12 build, both pinned by digest, and set `ORT_DYLIB_PATH`. At least 1.30 is required: the onnxruntime-genai decoder exports used for chat (GroupQueryAttention with a shared past/present buffer, shared quantized embeddings) produce wrong tokens on CUDA with the 1.24.x build `ort` used to bundle and with 1.28, and correct ones with 1.30 and 1.31. Against 1.30, 1.31 runs IndexTTS-2.5 about 14% faster (RTF 0.317 -> 0.271 on an RTX 4090) and the other models within 2%, with the same outputs; its CUDA 13 build was no faster on the RTX 4090 than the CUDA 12 one, so the CUDA 12 build stays. The backend remains ORT-specific at the API/config layer; CUDA/DML provider features are opt-in and must be validated against the active ORT execution providers before use. Both Dockerfiles download ONNX Runtime before copying the sources and build with BuildKit cache mounts for the Cargo registry and `target/` (BuildKit is the default builder since Docker 23; with Compose v2, `docker-compose build` uses it too), so a code change rebuilds only the crates it touches (`docker builder prune` drops them).
+ONNX Runtime is loaded at run time (the `ort` crate's `load-dynamic` feature), so building and checking need no ONNX Runtime at all. The worker loads the library named by `ORT_DYLIB_PATH`, else `onnxruntime.dll` / `libonnxruntime.so` beside its executable, else from the library search path. The supported runtime is the official ONNX Runtime **1.31.0** (the `ort` 2.0.0-rc.14 bindings request C API 24, which newer runtimes keep serving; every session is built in one process-wide `Environment`, `backend-ort`'s `ort_environment`): the container images (built with Nix, see below) carry the official CPU build and the official CUDA 13 build, both from the official NuGet packages pinned by digest (GitHub has answered 404 for github.com/microsoft/onnxruntime since November 2026), and set `ORT_DYLIB_PATH`. At least 1.30 is required: the onnxruntime-genai decoder exports used for chat (GroupQueryAttention with a shared past/present buffer, shared quantized embeddings) produce wrong tokens on CUDA with the 1.24.x build `ort` used to bundle and with 1.28, and correct ones with 1.30 and 1.31. Against 1.30, 1.31 runs IndexTTS-2.5 about 14% faster (RTF 0.317 -> 0.271 on an RTX 4090) and the other models within 2%, with the same outputs; its CUDA 13 build was no faster on the RTX 4090 than the CUDA 12 one (within 2-5%). Since 2026-11 the CUDA 13 build is used: it is the one the NuGet and PyPI packages carry, it adds sm_120 (Blackwell) kernels, and the export tools (torch, onnxruntime-gpu wheels) are CUDA 13 already. The backend remains ORT-specific at the API/config layer; CUDA/DML provider features are opt-in and must be validated against the active ORT execution providers before use. The images are Nix builds: the crate sources are vendored from `Cargo.lock`, and an unchanged input is not built again.
 
-On Windows, never rely on the search path: `C:\Windows\System32\onnxruntime.dll` (an older Windows ML copy) would be found. Put the 1.31 DLLs beside `worker.exe` or set `ORT_DYLIB_PATH`; `cargo test` binaries run from `target/<profile>/deps`, so tests that create sessions need `ORT_DYLIB_PATH`. `fetch_onnxruntime` takes the official Windows CUDA 12 zip, built with CUDA 12.8: put a CUDA 12.8+ runtime (cudart, cuBLAS) and cuDNN 9 on `PATH`, or the CUDA provider fails to load and models run on the CPU. The `onnxruntime-gpu==1.31.0` wheel on PyPI is a CUDA 13 build (it links `cublas64_13.dll`).
+On Windows, never rely on the search path: `C:\Windows\System32\onnxruntime.dll` (an older Windows ML copy) would be found. Put the 1.31 DLLs beside `worker.exe` or set `ORT_DYLIB_PATH`; `cargo test` binaries run from `target/<profile>/deps`, so tests that create sessions need `ORT_DYLIB_PATH`. `fetch_onnxruntime` takes the official Microsoft.ML.OnnxRuntime.Gpu.Windows NuGet package, a CUDA 13 build (built with CUDA 13.0): put a CUDA 13 runtime (cudart, cuBLAS, cuRAND) and cuDNN 9 for CUDA 13 on `PATH`, or the CUDA provider fails to load and models run on the CPU.
 
 
 ## Providers: CPU, CUDA, DML, TensorRT
@@ -28,58 +28,68 @@ Run `python -m scripts.local.benchmark_text_embeddings` with the CPU and CUDA re
 
 `mmarco-minilm-l12-onnx` implements `text.rerank` by pair-tokenizing each query/document, applying sigmoid to the single cross-encoder logit, sorting descending, and applying optional `top_n`. `/rerank`, `/v1/rerank`, and `/v2/rerank` return the vLLM-compatible `id`, `model`, `usage.total_tokens`, and `results[{index,document:{text},relevance_score}]` envelope. Both capabilities are also available through generic tasks and direct MCP/legacy-RPC methods `text_embed` and `text_rerank`.
 
-### NVIDIA Compose and ORT binary compatibility
+### Container images (Nix) and ORT binary compatibility
 
-`docker compose -f docker-compose-nvidia.yml up --build` builds only the worker
-with `cargo build --locked --release -p local-cli --bin worker --features cuda`
-(`ORT_CUDA_VERSION` stays `12`). The controller uses the ordinary CPU
-Dockerfile/image and has no GPU request. Only the worker declares Compose
-`gpus: all`, which requires Docker Compose 2.30.0 or newer; check with
-`docker compose version`. The worker is constrained to Linux x86_64, the target
-of the official CUDA build.
+The images are flake outputs built with Nix (`dockerTools.streamLayeredImage`),
+not Dockerfiles: `image-cpu` (`local-multimodal-infra:local`: controller and
+worker, CPU) and `image-cuda` (`local-multimodal-infra:nvidia-cuda13`: the
+worker with `--features cuda`). `python -m scripts.local.build_images` builds
+them and pipes them into `docker load`; on a host without Nix it runs the build
+in the official `nixos/nix` container (store kept in the Docker volume
+`lmi-nix-store`), on a copy of the checkout. Every input is pinned by the flake
+lock and the NuGet digests, so the same commit gives the same images; nothing
+is downloaded from apt, rustup or GitHub. The Compose files only run the images
+(`pull_policy: never`). Only the worker of `docker-compose-nvidia.yml` asks for
+the GPU (Compose `gpus`, Docker Compose 2.30.0 or newer); it is constrained to
+Linux x86_64, the target of the official CUDA build.
 
-The worker image adds `onnxruntime-linux-x64-gpu_cuda12-1.31.0.tgz` (built with CUDA 12.8) from the
-ONNX Runtime GitHub release (SHA-256
-`62d3af5269af2143b5d37494337573f1ffb8885f3ad7477ae0cb1cc79c8dedfd`):
-`libonnxruntime.so*`, `libonnxruntime_providers_shared.so` and
-`libonnxruntime_providers_cuda.so` go to `/usr/local/lib`, and
-`ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so`. The runtime base stays
-NVIDIA's full tag `nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04` with manifest
-digest `sha256:ac55d124da4882b497f732d8dfd9a702d5447a5f29d08d56da6f64f0a1eb34bc`
-(CUDA 12, cuDNN 9, Ubuntu 24.04 glibc 2.39). ONNX Runtime's CUDA EP
-documentation states that CUDA 12.x builds are compatible within the CUDA 12
-major family while cuDNN major versions must match. The final image runs `ldd`
-on the worker, the ORT core and both providers and fails the build if any
-library is missing.
+Layout, as the Compose files expect: binaries in `/usr/local/bin`, model specs
+in `/app/configs`, working directory `/app`, `/app/workdir` mounted; no shell,
+no package manager. ONNX Runtime comes from the official NuGet packages:
+`Microsoft.ML.OnnxRuntime` 1.31.0 (CPU, SHA-256
+`7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b`) and
+`Microsoft.ML.OnnxRuntime.Gpu.Linux` 1.31.0 (the CUDA 13 build, built with
+CUDA 13.0; SHA-256
+`7cd256a2b6a0713a55bbb7f60b175ff004d462d56a07572a15a2ed07456514d7`; its
+nuspec names commit `402979ac1bef89dcd55add41eaa7277c407599eb`), the
+`runtimes/linux-x64/native` libraries patched (autoPatchelf) to load Nix's
+libstdc++ and, for the CUDA provider, CUDA 13.0 cuBLAS 13 / cuRAND 10 / cudart
+13 and cuDNN 9.27 from nixpkgs (on its runpath; cuDNN is loaded with dlopen).
+`ORT_DYLIB_PATH` points at the store path. The CUDA provider carries kernels
+for sm_75 to sm_120. ONNX Runtime's CUDA EP documentation states that CUDA
+builds are compatible within their major family while cuDNN major versions
+must match. The `nix develop` shell uses the same ONNX Runtime package.
+
+The driver's `libcuda.so.1` comes from the host: the NVIDIA container runtime
+mounts it into `/usr/lib/x86_64-linux-gnu` or `/usr/lib64` (or, with CDI on a
+NixOS host, into `$NVIDIA_CTK_LIBCUDA_DIR`) and writes an `ld.so.cache`, which
+Nix's loader does not read; so the image's `/usr/local/bin/worker` is a small
+wrapper that puts those directories on `LD_LIBRARY_PATH`. Without it the CUDA
+probe fails and every model silently runs on the CPU. Verified 2026-11-29 on an
+RTX 4090 (NixOS host, CDI `--device nvidia.com/gpu=all`): the whole smoke suite
+(`--tests all`) against the two images, every model on the CUDA provider.
 
 Evidence:
 
-- ONNX Runtime 1.31.0 release assets and digests: <https://github.com/microsoft/onnxruntime/releases/tag/v1.31.0>
+- ONNX Runtime 1.31.0 NuGet packages: <https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.Gpu.Linux/1.31.0>, <https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.31.0>
 - ONNX Runtime CUDA/cuDNN compatibility: <https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements>
-- Official NVIDIA image/tag and Container Toolkit requirement: <https://catalog.ngc.nvidia.com/orgs/nvidia/containers/cuda/12.8.1-cudnn-runtime-ubuntu24.04>
 - NVIDIA CUDA minor-version/driver compatibility: <https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html>
 
-Reproducible inspection used for this choice:
+Reproducible inspection:
 
 ```bash
-# The release API lists each asset's sha256 digest:
-curl -s https://api.github.com/repos/microsoft/onnxruntime/releases/tags/v1.31.0 \
-  | jq -r '.assets[] | select(.name | test("linux-x64")) | "\(.name) \(.digest)"'
-tar -xzf onnxruntime-linux-x64-gpu_cuda12-1.31.0.tgz
-readelf -d onnxruntime-linux-x64-gpu_cuda12-1.31.0/lib/libonnxruntime_providers_cuda.so | grep NEEDED
-# Resolve the official tag's multi-arch manifest digest:
-docker buildx imagetools inspect nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+curl -fsSLO https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/1.31.0/microsoft.ml.onnxruntime.gpu.linux.1.31.0.nupkg
+sha256sum microsoft.ml.onnxruntime.gpu.linux.1.31.0.nupkg
+unzip -p microsoft.ml.onnxruntime.gpu.linux.1.31.0.nupkg '*.nuspec' | grep repository
+nix build .#onnxruntime-cuda && readelf -d result/lib/libonnxruntime_providers_cuda.so | grep -E 'NEEDED|RUNPATH'
 ```
 
-The pinned digest is the multi-architecture manifest-list digest. Compose sets
-`platform: linux/amd64`, so Docker selects its amd64 child manifest while the
-tag+digest still pins the official immutable manifest list.
-
-The host needs an NVIDIA driver compatible with CUDA 12 (NVIDIA documents
-driver 525 or newer for the CUDA 12 family) and NVIDIA Container Toolkit.
-`/health` proves only service health. Verify GPU visibility with
-`docker compose -f docker-compose-nvidia.yml exec worker nvidia-smi`, then run
-a real YOLO request against the running Compose deployment:
+The host needs an NVIDIA driver compatible with CUDA 13 (NVIDIA documents
+driver 580 or newer for the CUDA 13 family; CUDA 13 also drops GPUs older than
+Turing, sm_75) and NVIDIA Container Toolkit. `/health` proves only service
+health. The image has no `nvidia-smi` that runs (the host's binary needs the
+host's libc): watch the GPU with `nvidia-smi` on the host, then run a real YOLO
+request against the running Compose deployment:
 
 ```bash
 mkdir -p workdir/data
@@ -88,11 +98,10 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/infer \
   -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":"gpu-yolo","method":"object_detect","params":{"model":"yolo11n.onnx","image":{"path":"/app/workdir/data/yolo-input.jpg","mime":"image/jpeg"}}}'
 docker compose -f docker-compose-nvidia.yml logs worker |
-  grep 'lazy loading model'
+  grep -E 'lazy loading model|provider='
 ```
 
-This requires downloaded/enabled YOLO artifacts. Run
-`docker compose -f docker-compose-nvidia.yml exec worker nvidia-smi dmon -s pucvmet`
+This requires downloaded/enabled YOLO artifacts. Run `nvidia-smi dmon -s pucvmet` on the host
 concurrently to sample GPU activity. The lazy-load log exposes the effective
 provider order and dmon can show activity, but neither proves per-node GPU
 placement. IndexTTS CUDA policy is enabled because all six A, B, C, D, E, and F
@@ -126,7 +135,7 @@ Package (`scripts/local/unlimited_ocr_export.py export`, traced from the PyTorch
 - `unlimited_ocr_vision.onnx`: `pixel_values [N,3,1024,1024]` to the 273 image-token embeddings per page (16x16 projected features, an `image_newline` per row, a `view_seperator`). `unlimited_ocr_vision_tile.onnx`: gundam tiles `[N,3,640,640]` to `[N,100,1280]` projected features. FP16 with normalization layers in FP32. The two graphs share their weights (`unlimited_ocr_vision.data`, `vision_shared_initializers`, uploaded once): the export matches tensors by content, since tracing names folded constants per graph. At 640 SAM's and CLIP's position embeddings are resized with an antialiased bicubic interpolation ONNX has no operator for, so the export computes them eagerly and traces them as constants.
 - `unlimited_ocr_prefill.onnx` (L prompt tokens of one cache row, image embeddings spliced in by `images_seq_mask`) and `unlimited_ocr_decode.onnx` (one token of each of B rows). Both reference the same weights in `unlimited_ocr_llm.data`, listed under `device_shared_initializers`. Outputs are the 32 best logits per row (`top_values`, `top_ids`): greedy decoding with the n-gram ban and the page guard needs no more, and the batch never copies a vocabulary of logits to the host.
 - Weights: linear layers FP16 (q, k, v and the router's q/k in one projection), residual stream, norms and router FP32, attention GEMMs FP16 with FP32 accumulation and an FP16 masked softmax; routed experts int4, block-wise along K with block 64 (`com.microsoft.QMoE`, CUTLASS-prepacked, symmetric FP16 scales), CUDA only; LM head int8 (weight-only `MatMulNBits`, block 128). The token embedding table stays in host memory (`unlimited_ocr_embed.f16`): the LLM graphs take FP16 embeddings, which the runtime looks up. Measured on 15 public pages against upstream bf16 (character error rate without boxes, layout blocks found): int8 experts 0.15% / 94.5%; int4 per channel 0.71%; int4 block 128 0.56%; block 64 0.24%; block 32 0.55%; int8 LM head +0.03%; int4 LM head 0.94%. Default int4-b64 + int8 head: 0.22%, decode memory 5.2 -> 3.8 GB, ~15% faster decode (less weight to read). `--expert-precision` / `--lm-head-precision` / `--embeddings` select others.
-- `libuocr_ops.so`: ONNX Runtime custom ops (domain `local.uocr`, CUDA kernels, `crates/adapters/ocr/unlimited-ocr/cuda/uocr_ops.cu`), built into the package by `scripts/local/uocr_ops_build.py` (nvcc 12.8 in `nix develop .#ocr-export`, CUDA runtime linked statically so the CUDA 12 worker and the CUDA 13 Python wheel both load it, ORT headers from the official 1.31.0 NuGet package, no RUNPATH, glibc 2.34+). `QkvRope` turns the projection into q (pre-scaled), k, v (FP16, head-major) and the RMS-normalized router q/k, all with the page-2D RoPE; `RouterMask` is the router (block summaries, scores, top-16, entmax, top-12, bias) written straight into the FP16 attention mask. Together they replaced ~75 ONNX ops per layer and step. `scripts/local/uocr_ops_check.py` compares both with the torch reference the export traces (also under a CUDA graph). The adapter registers the library on every session; packages with it need CUDA.
+- `libuocr_ops.so`: ONNX Runtime custom ops (domain `local.uocr`, CUDA kernels, `crates/adapters/ocr/unlimited-ocr/cuda/uocr_ops.cu`), built into the package by `scripts/local/uocr_ops_build.py` (nvcc 13.0 in `nix develop` or `nix develop .#ocr-export`, CUDA runtime linked statically so it needs only the driver, ORT headers from the official 1.31.0 NuGet package, no RUNPATH, glibc 2.34+). `QkvRope` turns the projection into q (pre-scaled), k, v (FP16, head-major) and the RMS-normalized router q/k, all with the page-2D RoPE; `RouterMask` is the router (block summaries, scores, top-16, entmax, top-12, bias) written straight into the FP16 attention mask. Together they replaced ~75 ONNX ops per layer and step. `scripts/local/uocr_ops_check.py` compares both with the torch reference the export traces (also under a CUDA graph). The adapter registers the library on every session; packages with it need CUDA.
 
 Prompt and page coordinates (upstream `infer`): `[BOS] + ("<PAGE>" + image tokens) per page + "Multi page parsing."`; a base page has 273 image tokens, a gundam page of w x h tiles 273 + (10w+1) x 10h. Gundam (upstream crop mode): the tile grid is upstream's `dynamic_preprocess` (2-16 tiles of 640, the aspect ratio closest to the page's, pages within one tile get none); the page is resized to 640w x 640h (bicubic) and cut up; features are laid out as upstream does, tile rows first (10 features per tile and row, the newline feature after each row of the grid), then the global view and the separator. Both the attention and the router use a 2-axis RoPE: the position inside the token's page bucket (63 frequency pairs, theta 1e4) and its page folded mod 2 (one pair). Prompt tokens of page k are in bucket k, BOS and the instruction in bucket 0; generated text continues its page's bucket after that page's prompt tokens. Decode advances the coordinates on every `<PAGE>` the model emits (`sequence.rs`, a port of upstream's state machine).
 
@@ -140,7 +149,7 @@ Decode as CUDA graphs: a decode step is ~480 small kernels, so launching them co
 
 Scheduling: a request's documents get `rows = bucket(min(max_batch, documents, max_batch_slots / C))` cache rows. A free row takes the next document: its pages go through the vision graph one at a time, the prompt is prefilled in chunks of 1024 tokens into that row, and the first token is picked; then every decode step runs all rows (an idle row reads and writes only its own last slot). Rows are independent, so the order of documents does not change their text beyond box-coordinate noise (batched GEMMs). Sampling per row follows upstream: greedy, the 35-gram ban over the generated ids (window 128 for one page, 1024 for several), the page-count guard (EOS banned until every page was opened, forced after the last page or when a page reaches `max_page_tokens`).
 
-Accuracy and speed (RTX 4090, ORT 1.31 CUDA 12): on the smoke page, page 1 of the Unlimited-OCR-2 paper and 2- and 3-page documents, the text equals upstream's bf16 `infer` with box coordinates ignored (same token counts); coordinates differ by 1/1000 at times, also between runs (non-deterministic CUDA kernels). The Rust runtime and the Python one of the export script (`OnnxPackage`) agree the same way. One row decodes ~465 tokens/s on one-page documents (~425 on a 5-page one, its cache is larger), against ~400 for v1's package on the same machine; a decode step is 1.9-2.0 ms under the CUDA graph (2.2 ms without, v1 2.4-2.5 ms) with ~1.9 ms of GPU work. Before the custom ops and the CUDA graph it was 5.2 ms (~2770 nodes, ~180 tokens/s). Five one-page documents in parallel (8-row bucket) run at ~790 tokens/s: 3.7 s for five pages of the paper plus the smoke page, against 8.5 s for v1 page by page and 8.7 s as one 5-page document. A decode step reads the whole cache (masked), so it grows with `C`; reading only the selected blocks would keep it flat for long documents. The first prefill of a new prompt length is slow (~0.8 s, ORT's MoE kernels tune for each new token count); later ones take ~13 ms per page. GPU memory: ~6.7 GB peak (vision encoder), ~5.8 GB decoding.
+Accuracy and speed (RTX 4090, ORT 1.31; measured with the CUDA 12 build, the CUDA 13 build is within run-to-run noise): on the smoke page, page 1 of the Unlimited-OCR-2 paper and 2- and 3-page documents, the text equals upstream's bf16 `infer` with box coordinates ignored (same token counts); coordinates differ by 1/1000 at times, also between runs (non-deterministic CUDA kernels). The Rust runtime and the Python one of the export script (`OnnxPackage`) agree the same way. One row decodes ~465 tokens/s on one-page documents (~425 on a 5-page one, its cache is larger), against ~400 for v1's package on the same machine; a decode step is 1.9-2.0 ms under the CUDA graph (2.2 ms without, v1 2.4-2.5 ms) with ~1.9 ms of GPU work. Before the custom ops and the CUDA graph it was 5.2 ms (~2770 nodes, ~180 tokens/s). Five one-page documents in parallel (8-row bucket) run at ~790 tokens/s: 3.7 s for five pages of the paper plus the smoke page, against 8.5 s for v1 page by page and 8.7 s as one 5-page document. A decode step reads the whole cache (masked), so it grows with `C`; reading only the selected blocks would keep it flat for long documents. The first prefill of a new prompt length is slow (~0.8 s, ORT's MoE kernels tune for each new token count); later ones take ~13 ms per page. GPU memory: ~6.7 GB peak (vision encoder), ~5.8 GB decoding.
 
 ## Chat completion (Qwen3)
 
