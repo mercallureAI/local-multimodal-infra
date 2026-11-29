@@ -65,8 +65,6 @@ pub const CUDA_GRAPH_ENV: &str = "LOCAL_UNLIMITED_OCR_CUDA_GRAPH";
 const LOOP_CHECK_EVERY: usize = 16;
 /// Tiles per run of the tile vision graph (bounds its activations).
 const TILES_PER_RUN: usize = 4;
-/// Decode sessions (one per bucket) kept loaded.
-const GRAPH_DECODERS: usize = 3;
 /// In the error for an int8 package without CUDA; the smoke scripts match it.
 pub const NEEDS_CUDA: &str = "packed for CUDA";
 const HOST_OUTPUTS: [&str; 2] = ["top_values", "top_ids"];
@@ -143,8 +141,8 @@ pub struct UnlimitedOcrAdapter {
     prefill: OrtSession,
     /// The dynamic-shape decode session (`cuda_graph` off), loaded on use.
     decode: Option<OrtSession>,
-    /// Bucketed decode sessions, the most recently used last.
-    graph_decoders: Vec<GraphDecoder>,
+    /// The fixed-shape decode session of the current cache (CUDA graphs).
+    graph_decoder: Option<GraphDecoder>,
     last_timings: OcrTimings,
     /// Device weights of the LLM sessions: must outlive them, so it is the
     /// last field (with the vision graphs').
@@ -337,7 +335,7 @@ impl UnlimitedOcrAdapter {
             vision,
             prefill,
             decode: None,
-            graph_decoders: Vec::new(),
+            graph_decoder: None,
             last_timings: OcrTimings::default(),
             shared_weights,
             _vision_weights: vision_weights,
@@ -490,14 +488,16 @@ impl UnlimitedOcrAdapter {
             .collect::<Result<Vec<_>>>()?;
         let can_tile =
             |doc: usize| self.vision_tile.is_some() && grids[doc].iter().any(Option::is_some);
-        // A row's cache is at most what the longest base document takes:
-        // gundam prompts are several times longer, so a long document may not
-        // fit with tiles.
+        // A row's cache is at most what the longest base document, or one
+        // page with the most tiles, takes: gundam prompts are several times
+        // longer, so a long document may not fit with tiles.
         let runtime = &self.artifacts.manifest.runtime;
-        let max_region = self.prompt_region(&vec![
-            runtime.image_tokens_per_page;
-            settings.max_pages_per_document
-        ]);
+        let max_region = self
+            .prompt_region(&vec![
+                runtime.image_tokens_per_page;
+                settings.max_pages_per_document
+            ])
+            .max(self.prompt_region(&[largest_gundam_page(runtime)]));
         let gundam_fits = (0..documents.len())
             .map(|doc| {
                 self.prompt_region(&page_token_counts(runtime, &grids[doc], true)) <= max_region
@@ -649,16 +649,31 @@ impl UnlimitedOcrAdapter {
                 Sequence::new(&runtime, &self.instruction, &counts, limits)
             })
             .collect::<Vec<_>>();
-        // Documents decode in groups of one cache size each, so one long
-        // document does not make every short one take its cache (and leave
-        // room for fewer rows).
+        // One cache for all when it has a row for each document (up to
+        // max_batch); otherwise groups of one cache size each, so one long
+        // document does not leave the short ones fewer rows than they could
+        // have.
+        let min_region = geometry.min_blocks * geometry.block;
+        let region_of = |sequence: &Sequence| {
+            bucket_region(geometry.region([sequence.block_region]), min_region)
+        };
+        let rows_for = |region: usize, documents: usize| {
+            bucket_rows(
+                documents,
+                settings
+                    .max_batch
+                    .min(settings.max_batch_slots / geometry.capacity(region))
+                    .max(1),
+            )
+        };
+        let merged = sequences.iter().map(region_of).max().unwrap_or(min_region);
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
-        for (index, sequence) in sequences.iter().enumerate() {
-            let region = bucket_region(
-                geometry.region([sequence.block_region]),
-                geometry.min_blocks * geometry.block,
-            );
-            groups.entry(region).or_default().push(index);
+        if rows_for(merged, sequences.len()) >= sequences.len().min(settings.max_batch) {
+            groups.insert(merged, (0..sequences.len()).collect());
+        } else {
+            for (index, sequence) in sequences.iter().enumerate() {
+                groups.entry(region_of(sequence)).or_default().push(index);
+            }
         }
 
         // Per sequence: where the repetition check starts, when it last ran,
@@ -668,13 +683,7 @@ impl UnlimitedOcrAdapter {
         let mut retry = vec![false; sequences.len()];
         for (region, group) in groups {
             let capacity = geometry.capacity(region);
-            let rows = bucket_rows(
-                group.len(),
-                settings
-                    .max_batch
-                    .min(settings.max_batch_slots / capacity)
-                    .max(1),
-            );
+            let rows = rows_for(region, group.len());
             self.ensure_cache(rows, capacity, &runtime)?;
             timings.rows = timings.rows.max(rows);
             timings.capacity = timings.capacity.max(capacity);
@@ -1015,9 +1024,9 @@ impl UnlimitedOcrAdapter {
                 binding.write("local_mask", &OrtTensorData::Bool(local))?;
                 binding.write("remote_mask", &OrtTensorData::Bool(remote))?;
                 let decoder = self
-                    .graph_decoders
-                    .iter_mut()
-                    .find(|d| d.rows == rows && d.capacity == capacity)
+                    .graph_decoder
+                    .as_mut()
+                    .filter(|d| d.rows == rows && d.capacity == capacity)
                     .expect("the cache's decode session is loaded");
                 decoder.session.run_static_fixed(binding, Some(*graph_id))?;
                 vec![binding.read("top_ids")?]
@@ -1110,12 +1119,10 @@ impl UnlimitedOcrAdapter {
             // A session keeps every CUDA graph it captured until it is
             // dropped, and a new binding (new cache addresses) needs a new
             // graph: rather than piling graphs up in one session (~8 MB per
-            // cache change), the bucket gets a fresh session (~70 ms; the
+            // cache change), each cache gets a fresh session (~70 ms; the
             // weights are shared). The old cache, and so its binding, is gone.
-            self.graph_decoders
-                .retain(|d| !(d.rows == rows && d.capacity == capacity));
-            let decoder = self.graph_decoder(rows, capacity, nblk)?;
-            decoder.graph_id += 1;
+            self.graph_decoder = None;
+            let decoder = self.load_graph_decoder(rows, capacity, nblk)?;
             let graph_id = decoder.graph_id;
             let fixed_inputs = [
                 match host_embeddings {
@@ -1177,62 +1184,48 @@ impl UnlimitedOcrAdapter {
 }
 
 impl UnlimitedOcrAdapter {
-    /// The decode session of a bucket (loaded on first use, the least
-    /// recently used dropped beyond [`GRAPH_DECODERS`]).
-    fn graph_decoder(
+    /// A decode session of fixed shapes for a new cache.
+    fn load_graph_decoder(
         &mut self,
         rows: usize,
         capacity: usize,
         nblk: usize,
     ) -> Result<&mut GraphDecoder> {
-        if let Some(index) = self
-            .graph_decoders
-            .iter()
-            .position(|d| d.rows == rows && d.capacity == capacity)
-        {
-            let decoder = self.graph_decoders.remove(index);
-            self.graph_decoders.push(decoder);
-        } else {
-            let started = Instant::now();
-            let backend = self
-                .backend
-                .clone()
-                .with_dimension_override("batch", rows as i64)
-                .with_dimension_override("capacity", capacity as i64)
-                .with_dimension_override("blocks", nblk as i64)
-                .with_cuda_session_options(CudaSessionOptions {
-                    cuda_graph: true,
-                    ..CudaSessionOptions::default()
-                });
-            let session = load_llm(
-                &backend,
-                &self.artifacts.decode,
-                self.shared_weights.as_ref(),
-            )?;
-            if session.provider() != ProviderKind::Cuda {
-                return Err(InfraError::Unsupported(format!(
-                    "Unlimited-OCR CUDA graph decode needs CUDA, got {:?}",
-                    session.provider()
-                )));
-            }
-            tracing::info!(
-                model_id = %self.model_id,
-                rows,
-                capacity,
-                load_ms = started.elapsed().as_millis() as u64,
-                "Unlimited-OCR decode session loaded"
-            );
-            if self.graph_decoders.len() >= GRAPH_DECODERS {
-                self.graph_decoders.remove(0);
-            }
-            self.graph_decoders.push(GraphDecoder {
-                rows,
-                capacity,
-                session,
-                graph_id: 0,
+        let started = Instant::now();
+        let backend = self
+            .backend
+            .clone()
+            .with_dimension_override("batch", rows as i64)
+            .with_dimension_override("capacity", capacity as i64)
+            .with_dimension_override("blocks", nblk as i64)
+            .with_cuda_session_options(CudaSessionOptions {
+                cuda_graph: true,
+                ..CudaSessionOptions::default()
             });
+        let session = load_llm(
+            &backend,
+            &self.artifacts.decode,
+            self.shared_weights.as_ref(),
+        )?;
+        if session.provider() != ProviderKind::Cuda {
+            return Err(InfraError::Unsupported(format!(
+                "Unlimited-OCR CUDA graph decode needs CUDA, got {:?}",
+                session.provider()
+            )));
         }
-        Ok(self.graph_decoders.last_mut().expect("just pushed"))
+        tracing::info!(
+            model_id = %self.model_id,
+            rows,
+            capacity,
+            load_ms = started.elapsed().as_millis() as u64,
+            "Unlimited-OCR decode session loaded"
+        );
+        Ok(self.graph_decoder.insert(GraphDecoder {
+            rows,
+            capacity,
+            session,
+            graph_id: 1,
+        }))
     }
 }
 
@@ -1267,6 +1260,22 @@ fn page_token_counts(
             _ => runtime.image_tokens_per_page,
         })
         .collect()
+}
+
+/// The image token count of a gundam page with the largest tile grid.
+fn largest_gundam_page(runtime: &PackageRuntime) -> usize {
+    let Some(tiles) = runtime.tiles.as_ref() else {
+        return runtime.image_tokens_per_page;
+    };
+    let mut largest = 0;
+    for w in 1..=tiles.max_tiles {
+        for h in 1..=tiles.max_tiles / w {
+            if w * h >= tiles.min_tiles {
+                largest = largest.max((tiles.tile_grid * w + 1) * tiles.tile_grid * h);
+            }
+        }
+    }
+    runtime.image_tokens_per_page + largest
 }
 
 fn bucket_rows(documents: usize, limit: usize) -> usize {

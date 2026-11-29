@@ -351,7 +351,7 @@ fn file_ref(value: &Value) -> Result<FileRef> {
 fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> {
     let given = ["documents", "images", "image"]
         .into_iter()
-        .filter(|key| params.get(*key).is_some())
+        .filter(|key| params.get(*key).is_some_and(|value| !value.is_null()))
         .collect::<Vec<_>>();
     if given.len() > 1 {
         return Err(InfraError::BadRequest(format!(
@@ -668,6 +668,8 @@ mod tests {
         assert!(
             ocr_documents(&json!({ "image": page("a.png"), "images": [page("b.png")] })).is_err()
         );
+        // A null field is not given.
+        assert!(ocr_documents(&json!({ "image": null, "images": [page("b.png")] })).is_ok());
     }
 
     #[tokio::test]

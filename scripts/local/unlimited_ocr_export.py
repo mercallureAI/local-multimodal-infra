@@ -1053,7 +1053,10 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
                     # The same tensor under its own name, also written before.
                     name = init.name
                 elif init.name in digest_of or init.name in used:
-                    if not init.name.startswith("onnx::"):
+                    # Taken: by a different tensor (an error unless the name is
+                    # the exporter's own), or by this content met again in
+                    # this graph under another order (a copy of its own).
+                    if digest_of.get(init.name) != digest and not init.name.startswith("onnx::"):
                         raise RuntimeError(f"initializer `{init.name}` differs between graphs")
                     name = f"{init.name}@{Path(graph_name).stem}"
                 else:
@@ -1153,12 +1156,18 @@ def cmd_export(args: argparse.Namespace) -> int:
         from .uocr_ops_build import preflight
 
         preflight()
-    # The manifest goes first and comes back last: a package whose export
-    # failed half way has none, and the runtime refuses it, rather than
-    # loading new weights with old offsets.
-    previous = out / "manifest.json"
+    # The manifest steps aside first and comes back last: a package whose
+    # export failed half way has none, and the runtime refuses it rather than
+    # loading new weights with old offsets. The old one is kept as
+    # manifest.json.previous until the export is done, so a re-run after a
+    # failure still knows what the graphs it does not rewrite contain.
+    manifest_path = out / "manifest.json"
+    previous = out / "manifest.json.previous"
+    if manifest_path.is_file():
+        manifest_path.replace(previous)
     old = json.loads(previous.read_text(encoding="utf-8")) if previous.is_file() else None
-    previous.unlink(missing_ok=True)
+    if old is None and set(args.graphs) != {"vision", "llm"}:
+        raise SystemExit(f"{out} has no manifest: export every graph (no --graphs)")
     started = time.time()
     model, _ = load_upstream(source)
     config = model.config
@@ -1403,6 +1412,7 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
     partial = out / "manifest.json.partial"
     partial.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     partial.replace(out / "manifest.json")
+    (out / "manifest.json.previous").unlink(missing_ok=True)
 
 
 def sha256(path: Path) -> str:

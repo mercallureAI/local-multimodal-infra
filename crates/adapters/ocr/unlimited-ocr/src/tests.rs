@@ -331,22 +331,36 @@ fn python_runtime_parity_if_env_set() {
     let cases: BTreeMap<String, serde_json::Value> =
         serde_json::from_str(&std::fs::read_to_string(cases).unwrap()).unwrap();
     let names = reference.keys().cloned().collect::<Vec<_>>();
-    let documents = names
-        .iter()
-        .map(|name| {
-            cases[name]["case"]["pages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| Page::Path(PathBuf::from(p.as_str().unwrap())))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+    let pages = |name: &String| {
+        cases[name]["case"]["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| Page::Path(PathBuf::from(p.as_str().unwrap())))
+            .collect::<Vec<_>>()
+    };
+    let crop_mode = |name: &String| cases[name]["case"]["crop_mode"].as_bool().unwrap_or(false);
     let mut adapter = load(&model_dir, BTreeMap::new());
-    // The Python runtime's reference is base mode.
-    let out = adapter
-        .recognize_with(&documents, OcrVisionMode::Base)
-        .expect("ocr");
+    // As the Python runtime: gundam for references made in crop mode, base
+    // for the others.
+    let mut outputs = BTreeMap::new();
+    for (mode, gundam) in [(OcrVisionMode::Base, false), (OcrVisionMode::Gundam, true)] {
+        let picked = names
+            .iter()
+            .filter(|name| crop_mode(name) == gundam)
+            .cloned()
+            .collect::<Vec<_>>();
+        if picked.is_empty() {
+            continue;
+        }
+        let documents = picked.iter().map(pages).collect::<Vec<_>>();
+        let out = adapter.recognize_with(&documents, mode).expect("ocr");
+        outputs.extend(picked.into_iter().zip(out));
+    }
+    let out = names
+        .iter()
+        .map(|name| outputs.remove(name).unwrap())
+        .collect::<Vec<_>>();
     report(&adapter, "parity");
     let tokenizer = Tokenizer::from_file(&adapter.artifacts().tokenizer).unwrap();
     let mut mismatched = Vec::new();

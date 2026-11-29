@@ -127,8 +127,9 @@
       '';
       rootfsCpu = rootfs { bins = servicesCpu; ort = ortCpu; };
       # The NVIDIA container runtime mounts the driver's libraries
-      # (libcuda.so.1) into /usr/lib/x86_64-linux-gnu or /usr/lib64, or, with
-      # CDI on a NixOS host, into $NVIDIA_CTK_LIBCUDA_DIR, and writes an
+      # (libcuda.so.1) into /usr/lib/x86_64-linux-gnu (Debian-like hosts),
+      # /usr/lib64 or /usr/lib (Arch), or, with CDI on a NixOS host, into
+      # $NVIDIA_CTK_LIBCUDA_DIR or /run/opengl-driver/lib, and writes an
       # ld.so.cache that Nix's loader does not read: the worker starts
       # through a wrapper that puts them on LD_LIBRARY_PATH.
       # When the runtime's ldconfig left no libcuda.so.1 link (only
@@ -136,7 +137,7 @@
       # is no libcuda at all, it says so (models would run on the CPU).
       workerCudaWrapped = pkgs.writeShellScriptBin "worker" ''
         dirs=()
-        for dir in "''${NVIDIA_CTK_LIBCUDA_DIR:-}" /usr/lib/x86_64-linux-gnu /usr/lib64; do
+        for dir in "''${NVIDIA_CTK_LIBCUDA_DIR:-}" /run/opengl-driver/lib /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
           if [ -n "$dir" ] && [ -d "$dir" ]; then dirs+=("$dir"); fi
         done
         libcuda=
@@ -154,7 +155,8 @@
           dirs=("$link" "''${dirs[@]}")
         fi
         path=$(IFS=:; echo "''${dirs[*]}")
-        export LD_LIBRARY_PATH="$path''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        # No empty entry: that would search the working directory.
+        export LD_LIBRARY_PATH="$path''${LD_LIBRARY_PATH:+''${path:+:}$LD_LIBRARY_PATH}"
         exec ${workerCuda}/bin/worker "$@"
       '';
       rootfsCuda = rootfs { bins = workerCudaWrapped; ort = ortCuda; };

@@ -125,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     for item in args.package:
         name, _, path = item.partition("=")
         manifest = Path(path).resolve() / "manifest.json"
+        if not manifest.is_file():
+            raise SystemExit(f"[eval] {path} has no manifest.json (not a package, or its export failed)")
         digest = hashlib.sha256(manifest.read_bytes()).hexdigest()[:16]
         key = f"{Path(path).resolve()}@{digest}" + ("#gundam" if args.gundam else "")
         if key not in cache:

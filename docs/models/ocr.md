@@ -58,7 +58,11 @@ most of the recent text repeat itself, box coordinates and markup aside). In
 a loop in gundam mode (or with nothing to tile) is cut out of the text and its
 page closed, and the document's `finish_reason` is `repetition`. On 18 public
 pages (papers, Wikipedia, receipts, old newspapers) and 219 outputs, every loop
-was found 400–1000 tokens in and no ordinary page was flagged. A page with more
+was found 400–1000 tokens in and no ordinary page was flagged. The check looks
+at one page at a time, so a page that repeats the one before it is fine. A
+document too long to read with tiles (its cache would exceed that of the
+longest base document) is refused in `gundam` mode and not retried with tiles
+in `auto` mode. A page with more
 text than the per-page budget (a whole newspaper page) ends with `length`.
 
 ### Calling
@@ -71,7 +75,7 @@ form documents with `params`:
 | --- | --- |
 | none, or `"mode": "document"` | all files are one document |
 | `"mode": "pages"` | each file is its own document (pages decoded in parallel) |
-| `"documents": [[0, 1, 2], [3]]` | explicit documents: upload indices (from 0), slot or file names |
+| `"documents": [[0, 1, 2], [3]]` | explicit documents: indices of create_task's files (from 0), slot or file names; every uploaded file must be in a document |
 | `"vision_mode": "auto"` / `"base"` / `"gundam"` | how the pages are read (above) |
 
 JSON-RPC `ocr_recognize` takes file refs directly: `image` (one page),
