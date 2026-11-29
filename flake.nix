@@ -147,7 +147,7 @@
           done
         done
         if [ -z "$libcuda" ]; then
-          echo "worker: no libcuda.so from the NVIDIA container runtime in ''${dirs[*]:-/usr/lib/x86_64-linux-gnu /usr/lib64}; CUDA models will run on the CPU" >&2
+          echo "worker: no libcuda.so from the NVIDIA container runtime in ''${dirs[*]:-/run/opengl-driver/lib /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib}; CUDA models will run on the CPU" >&2
         elif [ "''${libcuda##*/}" != libcuda.so.1 ]; then
           link="/tmp/lmi-libcuda-$$"
           ${pkgs.coreutils}/bin/mkdir -p "$link"

@@ -1065,6 +1065,11 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
                     renames[init.name] = name
                     init.name = name
                 used.add(name)
+                if name not in offsets and by_digest.get(digest) in offsets:
+                    # The same bytes under another name: point at them.
+                    offsets[name] = offsets[by_digest[digest]]
+                    digest_of[name] = digest
+                    meta[name] = (init.data_type, [int(d) for d in init.dims])
                 if name not in offsets:
                     pad = (-handle.tell()) % 64
                     handle.write(b"\0" * pad)
@@ -1168,6 +1173,14 @@ def cmd_export(args: argparse.Namespace) -> int:
     old = json.loads(previous.read_text(encoding="utf-8")) if previous.is_file() else None
     if old is None and set(args.graphs) != {"vision", "llm"}:
         raise SystemExit(f"{out} has no manifest: export every graph (no --graphs)")
+    # Graphs a failed run had started to rewrite: the old manifest no longer
+    # describes them, so a partial run must rewrite them too.
+    pending_path = out / "export.pending.json"
+    pending = set(json.loads(pending_path.read_text())) if pending_path.is_file() else set()
+    stale = pending - set(args.graphs)
+    if stale:
+        raise SystemExit(f"a failed export left {sorted(stale)} half written: export them too (--graphs ...)")
+    pending_path.write_text(json.dumps(sorted(pending | set(args.graphs))))
     started = time.time()
     model, _ = load_upstream(source)
     config = model.config
@@ -1333,7 +1346,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: float) -> None:
     torch, _, _ = _lazy_imports()
     transformers = importlib.import_module("transformers")
-    files = sorted(p.name for p in out.iterdir() if p.is_file() and not p.name.startswith("manifest.json"))
+    files = sorted(p.name for p in out.iterdir()
+                   if p.is_file() and not p.name.startswith(("manifest.json", "export.pending")))
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "adapter": ADAPTER,
@@ -1413,6 +1427,7 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
     partial.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     partial.replace(out / "manifest.json")
     (out / "manifest.json.previous").unlink(missing_ok=True)
+    (out / "export.pending.json").unlink(missing_ok=True)
 
 
 def sha256(path: Path) -> str:

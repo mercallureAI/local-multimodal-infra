@@ -60,8 +60,8 @@ page closed, and the document's `finish_reason` is `repetition`. On 18 public
 pages (papers, Wikipedia, receipts, old newspapers) and 219 outputs, every loop
 was found 400–1000 tokens in and no ordinary page was flagged. The check looks
 at one page at a time, so a page that repeats the one before it is fine. A
-document too long to read with tiles (its cache would exceed that of the
-longest base document) is refused in `gundam` mode and not retried with tiles
+document too long to read with tiles (its cache would exceed both that of the
+longest base document and that of one page with the most tiles) is refused in `gundam` mode and not retried with tiles
 in `auto` mode. A page with more
 text than the per-page budget (a whole newspaper page) ends with `length`.
 

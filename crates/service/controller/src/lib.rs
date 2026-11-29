@@ -2283,7 +2283,7 @@ fn ocr_task_documents<'a>(
         .iter()
         .filter(|slot| slot.uploaded)
         .collect::<Vec<_>>();
-    let Some(groups) = params.get("documents") else {
+    let Some(groups) = params.get("documents").filter(|value| !value.is_null()) else {
         let mode =
             local_core::OcrMode::parse(params.get("mode")).map_err(InfraError::BadRequest)?;
         return Ok(match mode {

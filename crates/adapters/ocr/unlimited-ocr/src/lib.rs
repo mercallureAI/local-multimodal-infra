@@ -668,7 +668,9 @@ impl UnlimitedOcrAdapter {
         };
         let merged = sequences.iter().map(region_of).max().unwrap_or(min_region);
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
-        if rows_for(merged, sequences.len()) >= sequences.len().min(settings.max_batch) {
+        // (Rows come in powers of two: compare with what the documents would
+        // get with no slot budget at all.)
+        if rows_for(merged, sequences.len()) >= bucket_rows(sequences.len(), settings.max_batch) {
             groups.insert(merged, (0..sequences.len()).collect());
         } else {
             for (index, sequence) in sequences.iter().enumerate() {

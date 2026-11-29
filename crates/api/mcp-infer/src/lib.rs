@@ -349,9 +349,11 @@ fn file_ref(value: &Value) -> Result<FileRef> {
 /// document, `pages`: a document per page), else one `image` (or the params
 /// themselves as the file).
 fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> {
+    // A null field is not given (clients serialize None as null).
+    let field = |key: &str| params.get(key).filter(|value| !value.is_null());
     let given = ["documents", "images", "image"]
         .into_iter()
-        .filter(|key| params.get(*key).is_some_and(|value| !value.is_null()))
+        .filter(|key| field(key).is_some())
         .collect::<Vec<_>>();
     if given.len() > 1 {
         return Err(InfraError::BadRequest(format!(
@@ -369,7 +371,7 @@ fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> 
             .map(file_ref)
             .collect()
     };
-    if let Some(documents) = params.get("documents") {
+    if let Some(documents) = field("documents") {
         let documents = documents
             .as_array()
             .ok_or_else(|| {
@@ -388,7 +390,7 @@ fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> 
         }
         return Ok((None, documents));
     }
-    if let Some(images) = params.get("images") {
+    if let Some(images) = field("images") {
         let mode = OcrMode::parse(params.get("mode")).map_err(InfraError::BadRequest)?;
         let documents = mode.group(pages(images, "images")?);
         if documents.is_empty() {
@@ -399,7 +401,7 @@ fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> 
         return Ok((None, documents));
     }
     Ok((
-        Some(file_ref(params.get("image").unwrap_or(params))?),
+        Some(file_ref(field("image").unwrap_or(params))?),
         Vec::new(),
     ))
 }
@@ -670,6 +672,12 @@ mod tests {
         );
         // A null field is not given.
         assert!(ocr_documents(&json!({ "image": null, "images": [page("b.png")] })).is_ok());
+        let (_, docs) =
+            ocr_documents(&json!({ "documents": null, "images": [page("b.png")] })).unwrap();
+        assert_eq!(docs.len(), 1);
+        let (image, docs) =
+            ocr_documents(&json!({ "images": null, "image": page("c.png") })).unwrap();
+        assert!(image.is_some() && docs.is_empty());
     }
 
     #[tokio::test]
