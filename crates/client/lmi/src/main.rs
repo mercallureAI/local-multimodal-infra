@@ -28,6 +28,7 @@ Examples:
   lmi run asr.transcribe -f meeting.m4a -p language=zh -p hotwords:='[\"AstrBot\"]'
   lmi run ocr.recognize -f page1.png -f page2.png -p mode=pages
   lmi run object.detect -f photo.jpg
+  lmi run ocr.lines -f screenshot.png -p max_side:=2048
   lmi run tts.synthesize -p text='你好' -f reference_audio=voice.wav -o out/
   lmi run text.embed --params '{\"input\": [\"a\", \"b\"]}'
   lmi run chat.complete --params @request.json
@@ -36,10 +37,35 @@ Settings come from the environment: LOCAL_INFRA_URL (controller address)
 and LOCAL_INFRA_TOKEN (inference token). They are credentials of the
 system: never show their values to users.
 
-Output: the task result as JSON on stdout. Files the task made (speech) are
-saved in --out-dir and appear in the result as \"path\". lmi waits as long as
-the task runs; stopping it abandons the task. Errors go to stderr with exit
-code 1 (2 for a malformed command line).";
+Output: `lmi run` saves the whole task result as JSON in --out-dir
+(<task_kind>-<task_id>.json) and prints a short summary on stdout: that
+file (result_file), task_id, state, output_type and the files the task made
+(speech, saved in --out-dir; in the result they appear as \"path\"). Read
+the result file for the output (OCR lines, text, segments...); --stdout
+prints the whole result instead. `lmi models` prints on stdout. lmi waits as
+long as the task runs; stopping it abandons the task. Errors go to stderr
+with exit code 1 (2 for a malformed command line).";
+
+const RUN_AFTER_HELP: &str = "\
+Output: the whole task result is saved as JSON in --out-dir
+(<task_kind>-<task_id>.json, never over an earlier file), next to the files
+the task made (speech; in the result they appear as \"path\"). stdout gets a
+short summary: result_file, task_id, state, output_type and files. Read
+result_file for the output itself (OCR lines, text, segments...). --stdout
+prints the whole result on stdout instead and saves no result file.
+
+Without -o the files go to the working directory. When the result file
+cannot be written there (read-only), the whole result is printed on stdout
+instead, with the reason on stderr and exit code 1: pass -o with a writable
+directory.
+
+Exit code 1 when the task failed or a file it made could not be saved (the
+result is still saved, with a download_error in place of that file's path).
+
+Examples:
+  lmi run ocr.lines -f screenshot.png
+  lmi run ocr.recognize -f page1.png -f page2.png -o out/
+  lmi run asr.transcribe -f meeting.m4a --stdout";
 
 #[derive(Parser)]
 #[command(
@@ -72,7 +98,8 @@ enum Command {
         /// Only this task kind (e.g. asr.transcribe).
         task_kind: Option<String>,
     },
-    /// Run a task and print its result.
+    /// Run a task: save its whole result as JSON in --out-dir and print a summary.
+    #[command(after_help = RUN_AFTER_HELP)]
     Run {
         /// Task kind, as `lmi models` lists them (e.g. ocr.recognize).
         task_kind: String,
@@ -80,7 +107,9 @@ enum Command {
         #[arg(short, long)]
         model: Option<String>,
         /// An input file, as ROLE=PATH or PATH (the task kind's first file
-        /// role). Repeat for several files (OCR pages in order).
+        /// role). Repeat it only where the task kind takes several files
+        /// (ocr.recognize: pages, in order); one-file kinds (ocr.lines,
+        /// object.detect, asr.transcribe...) refuse more than one.
         #[arg(short = 'f', long = "file", value_name = "[ROLE=]PATH")]
         files: Vec<String>,
         /// A param: KEY=VALUE for a string, KEY:=JSON for any JSON value
@@ -91,9 +120,12 @@ enum Command {
         /// --param values are applied on top.
         #[arg(long = "params", value_name = "JSON|@FILE")]
         params_json: Option<String>,
-        /// Directory for the files the task makes.
+        /// Directory for the result file and the files the task makes.
         #[arg(short = 'o', long, default_value = ".")]
         out_dir: PathBuf,
+        /// Print the whole result on stdout instead of saving it to a file.
+        #[arg(long)]
+        stdout: bool,
     },
 }
 
@@ -109,7 +141,9 @@ async fn main() -> ExitCode {
             if complete {
                 ExitCode::SUCCESS
             } else {
-                eprintln!("lmi: some files were not saved (see download_error)");
+                eprintln!(
+                    "lmi: some files were not saved (see download_error or the message above)"
+                );
                 ExitCode::FAILURE
             }
         }
@@ -139,12 +173,17 @@ async fn run(cli: Cli) -> Result<(Value, bool)> {
             params,
             params_json,
             out_dir,
+            stdout,
         } => {
             let params = parse_params(params_json.as_deref(), &params)?;
             let files = parse_files(&files)?;
-            infra
+            let (result, complete) = infra
                 .run_task(&task_kind, model, files, params, &out_dir)
-                .await
+                .await?;
+            if stdout {
+                return Ok((result, complete));
+            }
+            Ok(result_or_summary(result, complete, &task_kind, &out_dir))
         }
     }
 }
@@ -493,6 +532,77 @@ fn cause(err: &reqwest::Error) -> String {
     text
 }
 
+/// Writes the result as JSON to `<out_dir>/<task_kind>-<task_id>.json` (a
+/// free name), returning its absolute path.
+fn save_result(result: &Value, task_kind: &str, out_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|err| format!("creating {}: {err}", out_dir.display()))?;
+    let id = result
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis())
+                .to_string()
+        });
+    let path = free_path(out_dir, &file_name_of(&format!("{task_kind}-{id}.json")));
+    let text = serde_json::to_string_pretty(result).map_err(|err| err.to_string())?;
+    std::fs::write(&path, text + "\n")
+        .map_err(|err| format!("writing {}: {err}", path.display()))?;
+    Ok(std::path::absolute(&path).unwrap_or(path))
+}
+
+/// The summary of the saved result; the whole result when it cannot be
+/// saved (a read-only working directory): the task is done, so its result
+/// is printed rather than lost (and the exit code is 1).
+fn result_or_summary(
+    result: Value,
+    complete: bool,
+    task_kind: &str,
+    out_dir: &Path,
+) -> (Value, bool) {
+    match save_result(&result, task_kind, out_dir) {
+        Ok(path) => (summary(&result, &path), complete),
+        Err(err) => {
+            eprintln!("lmi: {err}; printing the whole result instead (pass -o <writable dir>)");
+            (result, false)
+        }
+    }
+}
+
+/// What `lmi run` prints when the result went to a file: where it is, and
+/// enough to tell how the task went (the files it made, saved beside it).
+fn summary(result: &Value, path: &Path) -> Value {
+    let mut files = Vec::new();
+    let mut pending = vec![result.get("output").unwrap_or(&Value::Null)];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                if let Some(path) = object.get("path").and_then(Value::as_str) {
+                    if object.contains_key("uri") && !files.iter().any(|file| file == path) {
+                        files.push(path.to_string());
+                    }
+                }
+                if let Some(error) = object.get("download_error") {
+                    files.push(format!("not saved: {}", error.as_str().unwrap_or_default()));
+                }
+                pending.extend(object.values());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    json!({
+        "result_file": path,
+        "task_id": result.get("task_id"),
+        "state": result.get("state"),
+        "output_type": result.pointer("/output/type"),
+        "files": files,
+    })
+}
+
 fn models_of_kind(listing: &Value, kind: &str) -> Result<Value> {
     let guide = listing
         .pointer(&format!("/task_kinds/{}", escape_pointer(kind)))
@@ -752,6 +862,63 @@ mod tests {
             );
             assert!(!error.contains("127.0.0.1"), "{error}");
         }
+    }
+
+    #[test]
+    fn results_go_to_a_file_and_a_summary() {
+        let dir = std::env::temp_dir().join(format!("lmi-result-{}", std::process::id()));
+        let lines = (0..60)
+            .map(|i| json!({"text": format!("line {i}"), "confidence": 0.9}))
+            .collect::<Vec<_>>();
+        let result = json!({
+            "task_id": "abc",
+            "state": "succeeded",
+            "output": {"type": "ocr_lines", "lines": lines},
+        });
+        let path = save_result(&result, "ocr.lines", &dir).unwrap();
+        assert!(
+            path.is_absolute() && path.ends_with("ocr.lines-abc.json"),
+            "{}",
+            path.display()
+        );
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved, result);
+        // Never over an earlier result.
+        let again = save_result(&result, "ocr.lines", &dir).unwrap();
+        assert!(
+            again.ends_with("ocr.lines-abc-1.json"),
+            "{}",
+            again.display()
+        );
+        let printed = summary(&result, &path);
+        assert_eq!(printed["output_type"], "ocr_lines");
+        assert_eq!(printed["state"], "succeeded");
+        assert_eq!(printed["result_file"], json!(path));
+        assert!(printed.get("output").is_none());
+        // Files the task made are listed by their saved paths.
+        let speech = json!({
+            "task_id": "t2", "state": "succeeded",
+            "output": {"type": "tts_audio", "audio": {"uri": "assets://artifact/a.wav", "path": "/out/a.wav"}},
+        });
+        assert_eq!(summary(&speech, &path)["files"], json!(["/out/a.wav"]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unwritable_directory_prints_the_whole_result() {
+        let result = json!({"task_id": "x", "state": "succeeded", "output": {"type": "ocr_lines", "lines": [{"text": "a"}]}});
+        // A regular file where the directory should be: nothing can be written.
+        let blocker = std::env::temp_dir().join(format!("lmi-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, b"x").unwrap();
+        let (printed, complete) =
+            result_or_summary(result.clone(), true, "ocr.lines", &blocker.join("out"));
+        assert_eq!(printed, result);
+        assert!(!complete);
+        let dir = std::env::temp_dir().join(format!("lmi-ok-{}", std::process::id()));
+        let (printed, complete) = result_or_summary(result, true, "ocr.lines", &dir);
+        assert!(printed.get("result_file").is_some() && complete);
+        std::fs::remove_file(&blocker).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -88,21 +88,16 @@ configured model), `get_model`, `add_model`, `upsert_model`, `download_model`,
 **Results and files.** A task's `output.type` names its shape (as
 `list_models` lists). Files a task produced, such as synthesized speech, carry
 a signed download `url`, signed again each time the result is returned (they
-last 10 minutes; ask again with `get_task` for a new one).
-
-**Large results.** The task tools take `with_url_result`:
-
-- `auto` (default): results up to 1000 bytes of UTF-8 are returned inline;
-  longer ones as a 1000-byte preview plus a download URL.
-- `on`: always a preview plus a URL. `off`: always the whole result inline.
-
-URL results are saved as `.txt` artifacts (`preview`, `truncated`,
-`download_url`, `artifact_uri`, `size_bytes`, `sha256`, `expires_at`), kept 24
-hours (identical content reuses and renews one artifact). The download URL
-lasts 10 minutes; calling again gives a new one. URLs use
+last 10 minutes; ask again with `get_task` for a new one). URLs use
 `LOCAL_PUBLIC_BASE_URL`: set it to an address the agent can reach (not
 `127.0.0.1` when the agent runs elsewhere), and keep
 `LOCAL_UPLOAD_SIGNING_SECRET` fixed so URLs survive a restart.
+
+**Long results.** The task tools return every result whole, however long
+(the OCR lines of a dense page, long transcripts, embeddings): a client that
+keeps them out of its context writes them to a file itself, as `lmi` does by
+default. (`with_url_result`, which replaced results over 1000 bytes with a
+preview and a download URL, is gone; it is still accepted and ignored.)
 
 Check a running controller with the official Python SDK:
 `python -m scripts.local.mcp_standard_client --admin-token <token> --full`.
@@ -113,8 +108,13 @@ Check a running controller with the official Python SDK:
 that have one (a sandbox) instead of MCP tools. It talks to `/rpc/infer`:
 `create_task`, a raw-byte `POST` of each file to its signed upload URL,
 `start_task` with `wait`, then it saves the files the result links (speech)
-in `--out-dir` and prints the result with their local `path` in place of the
-URL. Errors go to stderr with exit code 1 (2 for a malformed command line).
+in `--out-dir`, with their local `path` in place of the URL, and the whole
+result as JSON beside them (`<task_kind>-<task_id>.json`). On stdout it prints
+a short summary: `result_file`, `task_id`, `state`, `output_type` and the
+saved `files`; `--stdout` prints the whole result instead (`lmi models` always
+prints). Without `-o` the files go to the working directory; when the result
+file cannot be written there (read-only), the whole result is printed on
+stdout instead, with the reason on stderr and exit code 1. Errors go to stderr with exit code 1 (2 for a malformed command line).
 It runs inference only: admin work stays on `/mcp/admin`.
 
 ```bash
@@ -122,6 +122,7 @@ export LOCAL_INFRA_URL=http://127.0.0.1:17890 LOCAL_INFRA_TOKEN=<inference token
 lmi models                      # installed models; files, params and output of each task kind
 lmi models ocr.recognize        # one task kind
 lmi run object.detect -f photo.jpg                       # role omitted: the kind's first file role
+lmi run ocr.lines -f screenshot.png -p max_side:=2048    # one image per task
 lmi run ocr.recognize -f p1.png -f p2.png -p mode=pages  # repeat -f for pages, in order
 lmi run asr.transcribe -f audio=talk.m4a -p hotwords:='["AstrBot"]'   # KEY=string, KEY:=JSON
 lmi run chat.complete --params @request.json             # all params as one JSON object
@@ -135,7 +136,7 @@ of `public_base_url` does not matter unless it contains `/assets/`), so the
 controller may be reached under another name (a container network) without
 changing its config. It never uses `HTTP(S)_PROXY`. Files stream both ways;
 a result file that cannot be saved gets a `download_error` in place of its
-`path`, the result is still printed, and the exit code is 1. `lmi` waits as long as the task runs, with
+`path`, the result is still saved, and the exit code is 1. `lmi` waits as long as the task runs, with
 no overall timeout: `start_task` answers when the task is done, and stopping
 `lmi` abandons the task.
 

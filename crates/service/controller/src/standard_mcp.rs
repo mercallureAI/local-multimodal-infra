@@ -7,10 +7,7 @@ use rmcp::{
     },
     ErrorData, RoleServer, ServerHandler,
 };
-use serde::Deserialize;
 use serde_json::{Map, Value};
-
-const MCP_RESULT_PREVIEW_MAX_BYTES: usize = 1_000;
 
 const INFER_INSTRUCTIONS: &str = "Local multimodal inference as tasks. \
 1. list_models: the installed models, their task kinds, and what each task kind takes (files, params) and returns. \
@@ -18,16 +15,7 @@ const INFER_INSTRUCTIONS: &str = "Local multimodal inference as tasks. \
 3. With files: create_task {task_kind, model, files, params}, POST each file's raw bytes to its uploads[].upload_url, then start_task {task_id} (it waits and returns the result). \
 Alternatively upload through sign_assets and pass the returned uri as files[].asset_uri to run_task. \
 Results are in output (output.type names its shape); generated files (speech audio) carry a download URL. \
-Long results come back as a preview plus download_url unless with_url_result is \"off\".";
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum WithUrlResult {
-    #[default]
-    Auto,
-    On,
-    Off,
-}
+Results come back whole, however long: save a large one to a file rather than reading it all.";
 
 impl ControllerState {
     /// The models a task can use now (enabled, downloaded) with their task
@@ -251,7 +239,7 @@ impl StandardMcpServer {
         if !self.access.allows(name) {
             return Err(InfraError::BadRequest(format!("unknown MCP tool `{name}`")));
         }
-        let (with_url_result, arguments) = result_url_policy(name, arguments)?;
+        let arguments = without_retired_arguments(name, arguments);
         let value = match name {
             "create_task" => {
                 let request = serde_json::from_value::<CreateTaskRequest>(arguments)?;
@@ -313,14 +301,16 @@ impl StandardMcpServer {
                 "unknown MCP tool `{other}`"
             ))),
         }?;
-        match with_url_result {
-            Some(policy) => {
-                let mut value = value;
-                self.refresh_asset_urls(&mut value);
-                self.present_inference_result(value, policy)
-            }
-            None => Ok(value),
+        Ok(self.present_inference_result(name, value))
+    }
+
+    /// A task result as the tools return it: whole (a client that wants it in
+    /// a file writes one), with fresh signed URLs for the files it links.
+    fn present_inference_result(&self, name: &str, mut value: Value) -> Value {
+        if is_inference_result_tool(name) {
+            self.refresh_asset_urls(&mut value);
         }
+        value
     }
 
     /// Gives every stored asset in a task result (an `assets://` uri, such as
@@ -362,57 +352,17 @@ impl StandardMcpServer {
             _ => {}
         }
     }
-
-    fn present_inference_result(&self, value: Value, policy: WithUrlResult) -> Result<Value> {
-        let text = serde_json::to_string(&value)?;
-        let needs_url = match policy {
-            WithUrlResult::Auto => text.len() > MCP_RESULT_PREVIEW_MAX_BYTES,
-            WithUrlResult::On => true,
-            WithUrlResult::Off => false,
-        };
-        if !needs_url {
-            return Ok(value);
-        }
-
-        let bytes = text.as_bytes();
-        let sha256 = sha256_hex(bytes);
-        let asset_path = format!("mcp/results/{sha256}.txt");
-        let expires_at = Utc::now() + chrono::Duration::seconds(DEFAULT_ARTIFACT_ASSET_TTL_SECS);
-        let (mut record, _) = self.state.assets.put_or_reuse_by_sha256_at_path(
-            AssetKind::Artifact,
-            &asset_path,
-            Some("text/plain; charset=utf-8".to_string()),
-            Some(expires_at),
-            bytes,
-            sha256,
-        )?;
-        self.state.decorate_asset(&mut record);
-        let preview = utf8_safe_prefix(&text, MCP_RESULT_PREVIEW_MAX_BYTES);
-        Ok(json!({
-            "preview": preview,
-            "truncated": preview.len() < text.len(),
-            "download_url": record.download_url,
-            "artifact_uri": record.uri,
-            "content_type": record.content_type,
-            "size_bytes": record.size,
-            "sha256": record.sha256,
-            "expires_at": record.expires_at,
-        }))
-    }
 }
 
-fn result_url_policy(name: &str, mut arguments: Value) -> Result<(Option<WithUrlResult>, Value)> {
-    if !is_inference_result_tool(name) {
-        return Ok((None, arguments));
+/// Drops `with_url_result`, which the task tools took before they returned
+/// every result whole, so clients still sending it keep working.
+fn without_retired_arguments(name: &str, mut arguments: Value) -> Value {
+    if is_inference_result_tool(name) {
+        if let Some(object) = arguments.as_object_mut() {
+            object.remove("with_url_result");
+        }
     }
-    let raw = arguments
-        .as_object_mut()
-        .and_then(|object| object.remove("with_url_result"));
-    let policy = raw
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    Ok((Some(policy), arguments))
+    arguments
 }
 
 fn is_inference_result_tool(name: &str) -> bool {
@@ -420,14 +370,6 @@ fn is_inference_result_tool(name: &str) -> bool {
         name,
         "create_task" | "start_task" | "get_task" | "wait_task" | "run_task"
     )
-}
-
-fn utf8_safe_prefix(value: &str, max_bytes: usize) -> &str {
-    let mut end = value.len().min(max_bytes);
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
 }
 
 impl McpAccess {
@@ -528,7 +470,6 @@ fn tool_definitions(access: McpAccess) -> Vec<Tool> {
                 ),
             ),
             ("wait_timeout_sec", number_schema()),
-            ("with_url_result", with_url_result_schema()),
         ])
     };
     let list_models = match access {
@@ -558,7 +499,6 @@ fn tool_definitions(access: McpAccess) -> Vec<Tool> {
                 ("task_id", string_schema()),
                 ("wait", bool_schema()),
                 ("timeout_sec", number_schema()),
-                ("with_url_result", with_url_result_schema()),
             ]),
         ),
         tool(
@@ -567,7 +507,6 @@ fn tool_definitions(access: McpAccess) -> Vec<Tool> {
             object_schema(&[
                 ("task_id", string_schema()),
                 ("timeout_sec", number_schema()),
-                ("with_url_result", with_url_result_schema()),
             ]),
         ),
         tool(
@@ -575,7 +514,6 @@ fn tool_definitions(access: McpAccess) -> Vec<Tool> {
             "Return a task's current state, upload slots, output and files without waiting.",
             object_schema(&[
                 ("task_id", string_schema()),
-                ("with_url_result", with_url_result_schema()),
             ]),
         ),
         tool(
@@ -870,9 +808,11 @@ fn task_kind_guide(kind: local_core::TaskKind) -> Value {
             "output": "ocr_text: text (all documents, blank line between), documents[{text, pages[], generated_tokens, finish_reason (stop, length, repetition: a decoding loop was cut out), vision_mode, retried}]; each page starts with <PAGE>, each block <BLOCK>category[x1, y1, x2, y2]<FORK>text (coordinates 0-999)",
         }),
         OcrLines => json!({
-            "does": "Text lines in a photo, screenshot or game frame, with boxes.",
-            "files": image("PNG, JPEG or BMP"),
-            "params": {},
+            "does": "Text lines in a photo, screenshot or game frame, with boxes (PP-OCRv5 mobile: Chinese, English, Japanese; no layout). Documents and scans (dense or multi-column pages, several pages, other scripts) go to ocr.recognize; a low confidence or few lines on such a page means it was not read.",
+            "files": image("one PNG, JPEG or BMP image per task (render PDF pages to images first)"),
+            "params": {
+                "max_side": "integer, default 1280: the longer side the image is scaled down to for text detection (320-4096); raise it for small print on a large image, at more time",
+            },
             "output": "ocr_lines: lines[{text, confidence, bbox{x, y, width, height}}], top to bottom",
         }),
         TextModerate => json!({
@@ -917,17 +857,6 @@ fn string_schema() -> JsonObject {
 
 fn number_schema() -> JsonObject {
     typed_schema("number")
-}
-
-fn with_url_result_schema() -> JsonObject {
-    let mut schema = string_schema();
-    schema.insert("enum".to_string(), json!(["auto", "on", "off"]));
-    schema.insert("default".to_string(), json!("auto"));
-    schema.insert(
-        "description".to_string(),
-        json!("auto stores results over 1000 UTF-8 bytes as a downloadable text artifact; on always creates the artifact; off always returns the complete result inline."),
-    );
-    schema
 }
 
 fn bool_schema() -> JsonObject {
@@ -1012,46 +941,34 @@ mod tests {
     }
 
     #[test]
-    fn inference_tools_expose_url_result_policy() {
-        for tool in tool_definitions(McpAccess::Infer)
-            .into_iter()
-            .filter(|tool| is_inference_result_tool(tool.name.as_ref()))
-        {
+    fn inference_tools_have_no_url_result_policy() {
+        for tool in tool_definitions(McpAccess::Infer) {
             let schema = serde_json::to_value(&tool).expect("serialize tool");
-            let policy = &schema["inputSchema"]["properties"]["with_url_result"];
-            assert_eq!(policy["default"], "auto", "{}: {schema}", tool.name);
-            assert_eq!(policy["enum"], json!(["auto", "on", "off"]));
+            assert!(
+                schema["inputSchema"]["properties"]
+                    .get("with_url_result")
+                    .is_none(),
+                "{}: {schema}",
+                tool.name
+            );
         }
-    }
-
-    #[test]
-    fn url_result_policy_is_removed_before_inference_dispatch() {
-        let (policy, arguments) = result_url_policy(
+        // Clients that still send it are not refused.
+        let arguments = without_retired_arguments(
             "run_task",
-            json!({"task_kind": "text.embed", "params": {"input": ["q"]}, "with_url_result": "on"}),
-        )
-        .expect("valid policy");
-        assert_eq!(policy, Some(WithUrlResult::On));
+            json!({"task_kind": "text.embed", "params": {"input": ["q"]}, "with_url_result": "auto"}),
+        );
         assert!(arguments.get("with_url_result").is_none());
-
-        let err = result_url_policy(
-            "get_task",
-            json!({"task_id": "t", "with_url_result": "sometimes"}),
-        )
-        .expect_err("invalid policy must fail");
-        assert!(err.to_string().contains("unknown variant"), "{err}");
+        assert_eq!(arguments["task_kind"], "text.embed");
+        // Other tools keep every argument.
+        let other = without_retired_arguments("list_models", json!({"with_url_result": "on"}));
+        assert_eq!(other["with_url_result"], "on");
     }
 
+    /// A long result (here the text lines of a dense page, ~8 KB) comes back
+    /// whole: before, results over 1000 bytes were replaced by a preview and
+    /// a download URL, and an agent reading `output.lines` found none.
     #[test]
-    fn utf8_preview_never_splits_a_code_point() {
-        let value = format!("{}界tail", "a".repeat(999));
-        let preview = utf8_safe_prefix(&value, MCP_RESULT_PREVIEW_MAX_BYTES);
-        assert_eq!(preview, "a".repeat(999));
-        assert!(value.is_char_boundary(preview.len()));
-    }
-
-    #[test]
-    fn url_result_modes_create_deduplicated_expiring_text_artifacts() {
+    fn long_task_results_come_back_whole() {
         let dir = tempfile::tempdir().expect("temp data dir");
         let state = ControllerState::new_with_options(
             ModelRegistry::from_models(Vec::new()),
@@ -1068,63 +985,39 @@ mod tests {
             state: state.clone(),
             access: McpAccess::Infer,
         };
-        let long_value = json!({"text": format!("{}界tail", "a".repeat(990))});
-        let full_text = serde_json::to_string(&long_value).expect("serialize result");
-
-        let short_value = json!({"text": "ok"});
-        let short_auto = server
-            .present_inference_result(short_value.clone(), WithUrlResult::Auto)
-            .expect("short auto result");
-        assert_eq!(short_auto, short_value);
-
-        let inline = server
-            .present_inference_result(long_value.clone(), WithUrlResult::Off)
-            .expect("off result");
-        assert_eq!(inline, long_value);
+        let lines = (0..60)
+            .map(|i| {
+                json!({
+                    "text": format!("第 {i} 行 line {i} of a dense page"),
+                    "confidence": 0.97,
+                    "bbox": {"x": 12.0, "y": 20.0 * i as f64, "width": 600.0, "height": 18.0},
+                })
+            })
+            .collect::<Vec<_>>();
+        let result = json!({
+            "task_id": "t",
+            "state": "succeeded",
+            "output": {"type": "ocr_lines", "lines": lines},
+        });
+        assert!(serde_json::to_string(&result).unwrap().len() > 4_000);
+        for tool in [
+            "start_task",
+            "wait_task",
+            "get_task",
+            "run_task",
+            "create_task",
+        ] {
+            let returned = server.present_inference_result(tool, result.clone());
+            assert_eq!(returned, result, "{tool}");
+            assert_eq!(returned["output"]["lines"].as_array().unwrap().len(), 60);
+        }
+        // No result artifact is stored.
         assert!(state
             .assets
             .list(&AssetListQuery::default())
             .expect("list assets")
             .assets
             .is_empty());
-
-        let first = server
-            .present_inference_result(long_value.clone(), WithUrlResult::Auto)
-            .expect("auto result");
-        assert_eq!(first["truncated"], true);
-        let preview = first["preview"].as_str().expect("preview");
-        assert!(preview.len() <= MCP_RESULT_PREVIEW_MAX_BYTES);
-        assert!(full_text.is_char_boundary(preview.len()));
-        assert!(first["download_url"]
-            .as_str()
-            .is_some_and(|url| url.starts_with("http://127.0.0.1:17890/assets/artifact/")));
-        let uri = first["artifact_uri"].as_str().expect("artifact URI");
-        let (record, bytes) = state.assets.read_bytes(uri).expect("read text artifact");
-        assert_eq!(bytes, full_text.as_bytes());
-        assert_eq!(
-            record.content_type.as_deref(),
-            Some("text/plain; charset=utf-8")
-        );
-        assert!(record.path.ends_with(".txt"));
-        let first_expiry = record.expires_at.expect("artifact expiry");
-
-        let second = server
-            .present_inference_result(long_value, WithUrlResult::On)
-            .expect("on result");
-        assert_eq!(second["artifact_uri"], first["artifact_uri"]);
-        let assets = state
-            .assets
-            .list(&AssetListQuery::default())
-            .expect("list deduplicated assets")
-            .assets;
-        assert_eq!(assets.len(), 1);
-        assert!(assets[0].expires_at.expect("renewed expiry") >= first_expiry);
-
-        let short = server
-            .present_inference_result(short_value, WithUrlResult::On)
-            .expect("short on result");
-        assert_eq!(short["truncated"], false);
-        assert!(short["download_url"].is_string());
     }
 
     #[test]
@@ -1325,22 +1218,6 @@ mod tests {
             );
         }
 
-        // A result too long to inline comes back as a text artifact whose
-        // download URL serves the whole result.
-        let long = json!({"text": "界".repeat(600), "audio": result["output"]["audio"].clone()});
-        let wrapped = server
-            .present_inference_result(long.clone(), WithUrlResult::Auto)
-            .expect("url result");
-        let url = wrapped["download_url"].as_str().expect("download_url");
-        let response = client.get(url).send().await.expect("download result");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()[header::CONTENT_TYPE],
-            "text/plain; charset=utf-8"
-        );
-        let downloaded: Value =
-            serde_json::from_slice(&response.bytes().await.expect("result bytes")).expect("json");
-        assert_eq!(downloaded, long);
         server_task.abort();
     }
 

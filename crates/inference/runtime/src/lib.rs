@@ -1087,8 +1087,8 @@ impl LoadedModel {
             (
                 LoadedModel::Ppocrv5Mobile(adapter),
                 TaskKind::OcrLines,
-                InferenceInput::OcrLines { image },
-            ) => adapter.ocr_lines(image),
+                InferenceInput::OcrLines { image, max_side },
+            ) => adapter.ocr_lines(image, *max_side),
             #[cfg(feature = "moderation")]
             (
                 LoadedModel::Qwen3Guard(adapter),

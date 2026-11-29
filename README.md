@@ -138,7 +138,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 
 ### 命令行 `lmi`
 
-`crates/client/lmi`：一条命令跑一个任务（建任务、上传文件、等待结果、下载产物），结果以 JSON 输出到 stdout。地址和 token 从环境变量 `LOCAL_INFRA_URL`、`LOCAL_INFRA_TOKEN` 读取；它只做推理，管理功能仍走 MCP 管理目录。
+`crates/client/lmi`：一条命令跑一个任务（建任务、上传文件、等待结果、下载产物），完整结果以 JSON 存到 `-o` 目录（`<task_kind>-<task_id>.json`），stdout 只打印摘要（结果文件、状态、产物路径），`--stdout` 改为直接打印完整结果。地址和 token 从环境变量 `LOCAL_INFRA_URL`、`LOCAL_INFRA_TOKEN` 读取；它只做推理，管理功能仍走 MCP 管理目录。
 
 ```bash
 lmi models                                    # 已安装模型与每种任务的文件、参数、输出

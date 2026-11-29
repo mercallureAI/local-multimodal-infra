@@ -21,8 +21,17 @@ curl --data-binary @frame.png -H "authorization: Bearer $TOKEN" \
 # {"lines": [{"text", "confidence", "bbox"}]}
 ```
 
-Generic task: `ocr.lines` (upload `image`). It also reads the text in images
-sent to [content moderation](moderation.md).
+Generic task: `ocr.lines` (upload one `image`: PNG, JPEG or BMP; render PDF
+pages to images first; more than one file is refused, one task per image).
+It also reads the text in images sent to [content moderation](moderation.md).
+
+It is made for photos, screenshots, UI and game frames. Documents and scans
+(dense or multi-column pages, several pages, scripts beyond Chinese, English
+and Japanese) go to [`ocr.recognize`](#unlimited-ocr-2-onnx): on those this
+mobile detector finds few lines, with low confidence. `max_side` (param, or
+`?max_side=` on `/v1/ocr/lines`; 320 to 4096, default the spec's
+`det_limit_side_len`) sets the longer side the image is scaled down to for
+detection: raise it for small print on a large image, at more time.
 
 | Metadata | Spec value | Meaning |
 | --- | --- | --- |

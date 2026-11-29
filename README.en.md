@@ -170,7 +170,9 @@ Every event and option: [realtime voice protocol](docs/realtime-voice.md).
 ### Command line (`lmi`)
 
 `crates/client/lmi`: one command per task (creates it, uploads the files,
-waits, saves what it made), the result as JSON on stdout. The address and
+waits, saves what it made); the whole result goes to a JSON file in `-o`
+(`<task_kind>-<task_id>.json`) and stdout gets a summary (result file, state,
+saved files); `--stdout` prints the whole result instead. The address and
 token come from `LOCAL_INFRA_URL` and `LOCAL_INFRA_TOKEN`; it only runs
 inference, admin stays on the admin MCP catalog.
 

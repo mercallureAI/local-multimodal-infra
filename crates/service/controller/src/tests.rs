@@ -1033,7 +1033,9 @@ async fn answer_ocr_lines(
     Json(task): Json<InferenceTask>,
 ) -> impl IntoResponse {
     let image = match &task.input {
-        InferenceInput::OcrLines { image } => image.path.as_ref().and_then(|p| fs::read(p).ok()),
+        InferenceInput::OcrLines { image, .. } => {
+            image.path.as_ref().and_then(|p| fs::read(p).ok())
+        }
         _ => None,
     };
     seen.lock().expect("seen lock").push((task, image));
@@ -1158,7 +1160,7 @@ async fn ocr_lines_hands_the_body_to_the_worker_as_a_temporary_image() {
     assert_eq!(task.model_id.as_deref(), Some("ppocrv5-mobile-onnx"));
     assert_eq!(image.as_deref(), Some(&b"\x89PNG not really a png"[..]));
     // The temporary image is gone once answered.
-    let InferenceInput::OcrLines { image } = &task.input else {
+    let InferenceInput::OcrLines { image, .. } = &task.input else {
         panic!("not ocr.lines");
     };
     assert!(!image.path.as_ref().expect("path").exists());
@@ -1353,7 +1355,7 @@ async fn answer_moderation(
     Json(task): Json<InferenceTask>,
 ) -> impl IntoResponse {
     let image = match &task.input {
-        InferenceInput::ImageNsfw { image } | InferenceInput::OcrLines { image } => {
+        InferenceInput::ImageNsfw { image } | InferenceInput::OcrLines { image, .. } => {
             image.path.as_ref().and_then(|p| fs::read(p).ok())
         }
         _ => None,
@@ -1629,4 +1631,96 @@ fn ocr_task_document_indices_count_every_file() {
         ocr_task_documents(&slots, &BTreeMap::new()).unwrap()[0].len(),
         2
     );
+}
+
+#[tokio::test]
+async fn one_file_task_kinds_refuse_more_files_and_take_max_side() {
+    let controller = test_controller_with_temp_data_dir();
+    let slot = |name: &str| TaskUploadSlot {
+        slot: name.to_string(),
+        file_name: format!("{name}.png"),
+        mime: Some("image/png".to_string()),
+        role: Some("image".to_string()),
+        required: true,
+        upload_url: String::new(),
+        asset_uri: None,
+        expires_at: Utc::now(),
+        uploaded: true,
+        path: Some(PathBuf::from(format!("/tmp/{name}.png"))),
+        uploaded_at: None,
+    };
+    let status =
+        |kind: TaskKind, uploads: Vec<TaskUploadSlot>, params: serde_json::Value| TaskStatus {
+            task_id: "t".to_string(),
+            task_kind: kind,
+            model_id: None,
+            state: GenericTaskState::Ready,
+            uploads,
+            params: serde_json::from_value(params).unwrap(),
+            output: None,
+            files: Vec::new(),
+            error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+    // Two pages to ocr.lines: refused, not the second one dropped.
+    let err = controller
+        .inference_task_from_status(&status(
+            TaskKind::OcrLines,
+            vec![slot("p1"), slot("p2")],
+            json!({}),
+        ))
+        .await
+        .expect_err("two images");
+    let message = err.to_string();
+    assert!(
+        message.contains("ocr.lines takes one image file, got 2 (p1.png, p2.png)"),
+        "{message}"
+    );
+    assert!(message.contains("ocr.recognize"), "{message}");
+    for kind in [
+        TaskKind::ObjectDetect,
+        TaskKind::DepthEstimate,
+        TaskKind::ImageNsfw,
+    ] {
+        assert!(controller
+            .inference_task_from_status(&status(kind, vec![slot("a"), slot("b")], json!({})))
+            .await
+            .is_err());
+    }
+    // One image, with and without max_side.
+    let task = controller
+        .inference_task_from_status(&status(
+            TaskKind::OcrLines,
+            vec![slot("p1")],
+            json!({"max_side": "2048"}),
+        ))
+        .await
+        .expect("one image");
+    assert!(matches!(
+        task.input,
+        InferenceInput::OcrLines {
+            max_side: Some(2048),
+            ..
+        }
+    ));
+    let task = controller
+        .inference_task_from_status(&status(TaskKind::OcrLines, vec![slot("p1")], json!({})))
+        .await
+        .expect("default size");
+    assert!(matches!(
+        task.input,
+        InferenceInput::OcrLines { max_side: None, .. }
+    ));
+    for bad in [json!(100), json!(9000), json!("big")] {
+        assert!(controller
+            .inference_task_from_status(&status(
+                TaskKind::OcrLines,
+                vec![slot("p1")],
+                json!({ "max_side": bad }),
+            ))
+            .await
+            .is_err());
+    }
+    cleanup_test_controller(&controller);
 }

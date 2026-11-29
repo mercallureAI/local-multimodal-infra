@@ -1269,15 +1269,43 @@ impl ControllerState {
             })
         };
         let first_file = || status.uploads.iter().find(|upload| upload.uploaded);
+        // The one file of a one-file task kind: more is an error (it used to
+        // read the first and drop the rest without a word).
+        let one_file = |what: &str| -> Result<&TaskUploadSlot> {
+            // Its wire name (ocr.lines).
+            let kind = serde_json::to_value(status.task_kind)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let files = status
+                .uploads
+                .iter()
+                .filter(|upload| upload.uploaded)
+                .collect::<Vec<_>>();
+            if files.len() > 1 {
+                let names = files
+                    .iter()
+                    .map(|file| file.file_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let hint = if status.task_kind == local_core::TaskKind::OcrLines {
+                    "; the pages of a document go to ocr.recognize"
+                } else {
+                    ""
+                };
+                return Err(InfraError::BadRequest(format!(
+                    "{kind} takes one {what} file, got {} ({names}): run one task per file{hint}",
+                    files.len()
+                )));
+            }
+            uploaded(what)
+                .or_else(first_file)
+                .ok_or_else(|| InfraError::BadRequest(format!("{kind} requires an {what} upload")))
+        };
         let to_ref = |upload: &TaskUploadSlot| self.file_ref_from_upload(upload);
         let input = match status.task_kind {
             local_core::TaskKind::ObjectDetect => InferenceInput::ObjectDetect {
-                image: uploaded("image")
-                    .or_else(first_file)
-                    .ok_or_else(|| {
-                        InfraError::BadRequest("object.detect requires an image upload".to_string())
-                    })
-                    .and_then(to_ref)?,
+                image: one_file("image").and_then(to_ref)?,
             },
             local_core::TaskKind::OcrRecognize => {
                 if !status.uploads.iter().any(|upload| upload.uploaded) {
@@ -1303,22 +1331,11 @@ impl ControllerState {
                 }
             }
             local_core::TaskKind::OcrLines => InferenceInput::OcrLines {
-                image: uploaded("image")
-                    .or_else(first_file)
-                    .ok_or_else(|| {
-                        InfraError::BadRequest("ocr.lines requires an image upload".to_string())
-                    })
-                    .and_then(to_ref)?,
+                image: one_file("image").and_then(to_ref)?,
+                max_side: ocr_max_side(status.params.get("max_side"))?,
             },
             local_core::TaskKind::DepthEstimate => InferenceInput::DepthEstimate {
-                image: uploaded("image")
-                    .or_else(first_file)
-                    .ok_or_else(|| {
-                        InfraError::BadRequest(
-                            "depth.estimate requires an image upload".to_string(),
-                        )
-                    })
-                    .and_then(to_ref)?,
+                image: one_file("image").and_then(to_ref)?,
                 grid: depth_grid(|key| {
                     status.params.get(key).map(|value| {
                         value
@@ -1328,25 +1345,13 @@ impl ControllerState {
                 })?,
             },
             local_core::TaskKind::ImageNsfw => InferenceInput::ImageNsfw {
-                image: uploaded("image")
-                    .or_else(first_file)
-                    .ok_or_else(|| {
-                        InfraError::BadRequest("image.nsfw requires an image upload".to_string())
-                    })
-                    .and_then(to_ref)?,
+                image: one_file("image").and_then(to_ref)?,
             },
             local_core::TaskKind::TextModerate => InferenceInput::TextModerate {
                 texts: text_list_param(&status.params, &["input", "texts", "text"])?,
             },
             local_core::TaskKind::AsrTranscribe => InferenceInput::AsrTranscribe {
-                audio: uploaded("audio")
-                    .or_else(first_file)
-                    .ok_or_else(|| {
-                        InfraError::BadRequest(
-                            "asr.transcribe requires an audio upload".to_string(),
-                        )
-                    })
-                    .and_then(to_ref)?,
+                audio: one_file("audio").and_then(to_ref)?,
             },
             local_core::TaskKind::TtsSynthesize => {
                 let text = status
@@ -2153,7 +2158,11 @@ async fn ocr_lines(
     Query(query): Query<BTreeMap<String, String>>,
     body: Bytes,
 ) -> axum::response::Response {
-    let task = |image| InferenceInput::OcrLines { image };
+    let max_side = match ocr_max_side(query.get("max_side").map(|side| json!(side)).as_ref()) {
+        Ok(max_side) => max_side,
+        Err(err) => return error_response(err),
+    };
+    let task = |image| InferenceInput::OcrLines { image, max_side };
     match direct_image_task(&state, local_core::TaskKind::OcrLines, &query, &body, task).await {
         Ok(InferenceOutput::OcrLines { lines }) => Json(json!({ "lines": lines })).into_response(),
         Ok(other) => error_response(InfraError::Backend(format!(
@@ -2231,6 +2240,23 @@ async fn depth_map(
 
 /// A depth grid from `cols` and `rows` (both or neither); `get` is `None`
 /// for a missing key, `Some(None)` for one that is not a whole number.
+/// `max_side` of `ocr.lines` (a number or a numeric string), 320 to 4096.
+fn ocr_max_side(value: Option<&Value>) -> Result<Option<u32>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .filter(|side| (320..=4096).contains(side))
+        .map(|side| Some(side as u32))
+        .ok_or_else(|| {
+            InfraError::BadRequest(format!(
+                "ocr.lines max_side must be a whole number from 320 to 4096, got {value}"
+            ))
+        })
+}
+
 fn depth_grid(get: impl Fn(&str) -> Option<Option<u64>>) -> Result<Option<local_core::DepthGrid>> {
     match (get("cols"), get("rows")) {
         (None, None) => Ok(None),
@@ -2394,7 +2420,10 @@ fn image_task_input(kind: local_core::TaskKind, image: FileRef) -> Result<Infere
             documents: Vec::new(),
             vision_mode: Default::default(),
         },
-        TaskKind::OcrLines => InferenceInput::OcrLines { image },
+        TaskKind::OcrLines => InferenceInput::OcrLines {
+            image,
+            max_side: None,
+        },
         TaskKind::ImageNsfw => InferenceInput::ImageNsfw { image },
         TaskKind::DepthEstimate => InferenceInput::DepthEstimate { image, grid: None },
         other => {

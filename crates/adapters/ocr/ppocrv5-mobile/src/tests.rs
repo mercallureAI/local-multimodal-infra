@@ -166,7 +166,7 @@ fn real_model_reads_the_test_image_if_env_set() {
     eprintln!("providers: det {:?}, rec {:?}", det.provider, rec.provider);
     let started = std::time::Instant::now();
     let InferenceOutput::OcrLines { lines } = adapter
-        .ocr_lines(&FileRef::local(&image))
+        .ocr_lines(&FileRef::local(&image), None)
         .expect("the image is read")
     else {
         panic!("not OcrLines");
@@ -178,7 +178,9 @@ fn real_model_reads_the_test_image_if_env_set() {
         ["xkeyC", "猫猫ねこ Neko_42", "VRChat 名牌测试 Hello"]
     );
     let started = std::time::Instant::now();
-    adapter.ocr_lines(&FileRef::local(&image)).expect("again");
+    adapter
+        .ocr_lines(&FileRef::local(&image), None)
+        .expect("again");
     eprintln!("warm run {:?}", started.elapsed());
 }
 
@@ -220,7 +222,9 @@ fn stage_timings_if_env_set() {
     eprintln!("providers: {:?}", adapter.provider_report());
     for i in 0..10 {
         let t0 = std::time::Instant::now();
-        let boxes = adapter.detect(&image).unwrap();
+        let boxes = adapter
+            .detect(&image, adapter.config.det_limit_side_len)
+            .unwrap();
         let t1 = std::time::Instant::now();
         let lines = adapter.recognize(&image, &boxes).unwrap();
         let t2 = std::time::Instant::now();

@@ -1245,8 +1245,43 @@ def run_ppocr(model_dir: Path, data_dir: Path, timestamp: str, timeout: float) -
     if payload.get("state") != "succeeded" or not isinstance(output, dict) or output.get("type") != "ocr_lines":
         raise SmokeError(f"ocr.lines generic task did not succeed: {payload}")
     validate_ppocr_lines(output.get("lines"), "ocr.lines generic task")
-    save_json(out, {"input_image": str(image), "direct": direct, "task": payload})
-    print(f"[smoke] ppocr lines={direct_texts} saved {out}")
+
+    # A larger detection size (max_side) reads the same lines.
+    status, sized = raw_request(
+        "POST",
+        f"{CONTROLLER_URL}/v1/ocr/lines?model={PPOCR_MODEL_ID}&max_side=2048",
+        image.read_bytes(),
+        {"Content-Type": content_type, "Authorization": f"Bearer {INFER_TOKEN}"},
+        timeout,
+    )
+    if status != 200:
+        raise SmokeError(f"POST /v1/ocr/lines?max_side=2048 returned HTTP {status}: {sized}")
+    validate_ppocr_lines(sized.get("lines"), "POST /v1/ocr/lines?max_side=2048")
+
+    # Two images to one ocr.lines task are refused, not the second dropped.
+    two = rpc_create_task(
+        {
+            "task_kind": "ocr.lines",
+            "model": PPOCR_MODEL_ID,
+            "files": [
+                {"name": f"a-{image.name}", "mime": content_type, "role": "image", "required": True},
+                {"name": f"b-{image.name}", "mime": content_type, "role": "image", "required": True},
+            ],
+            "params": {},
+        },
+        f"smoke-ppocr-two-{timestamp}",
+        timeout,
+    )
+    for upload in two.get("uploads", []):
+        upload_file(upload["upload_url"], image, content_type, timeout)
+    status, refused = rpc_infer(
+        "start_task", {"task_id": two["task_id"], "wait": True}, f"smoke-ppocr-two-start-{timestamp}", timeout
+    )
+    refused_text = json.dumps(refused, ensure_ascii=False)
+    if "takes one image file" not in refused_text:
+        raise SmokeError(f"ocr.lines with two images must be refused: HTTP {status}: {refused_text[:400]}")
+    save_json(out, {"input_image": str(image), "direct": direct, "task": payload, "two_images": refused})
+    print(f"[smoke] ppocr lines={direct_texts}, max_side ok, two images refused; saved {out}")
 
 
 def run_moderation(model_dir: Path, data_dir: Path, timestamp: str, timeout: float) -> None:

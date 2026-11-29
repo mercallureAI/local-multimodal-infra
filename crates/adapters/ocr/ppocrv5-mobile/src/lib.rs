@@ -39,6 +39,10 @@ const REC_HEIGHT: u32 = 48;
 /// Boxes smaller than this (detection pixels) are noise.
 const MIN_BOX_SIDE: u32 = 3;
 
+/// Bounds of a request's detection size (`max_side`).
+pub const MIN_DET_SIDE: u32 = 320;
+pub const MAX_DET_SIDE: u32 = 4096;
+
 /// Thresholds and sizes, overridable in the spec's `metadata`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PpocrConfig {
@@ -184,7 +188,10 @@ impl PpocrAdapter {
     }
 
     /// The text lines of an image, top to bottom then left to right.
-    pub fn ocr_lines(&mut self, image: &FileRef) -> Result<InferenceOutput> {
+    /// `max_side`: the longer side the image is scaled down to for detection
+    /// (320 to 4096; the spec's `det_limit_side_len` when absent): more finds
+    /// smaller print on a dense page, at more time.
+    pub fn ocr_lines(&mut self, image: &FileRef, max_side: Option<u32>) -> Result<InferenceOutput> {
         let path = local_files::local_path(image)?;
         let image = ImageReader::open(&path)
             .and_then(|reader| reader.with_guessed_format())
@@ -192,14 +199,17 @@ impl PpocrAdapter {
             .decode()
             .map_err(|err| InfraError::BadRequest(format!("cannot decode the image: {err}")))?
             .to_rgb8();
-        let boxes = self.detect(&image)?;
+        let limit = max_side.map_or(self.config.det_limit_side_len, |side| {
+            side.clamp(MIN_DET_SIDE, MAX_DET_SIDE)
+        });
+        let boxes = self.detect(&image, limit)?;
         let lines = self.recognize(&image, &boxes)?;
         Ok(InferenceOutput::OcrLines { lines })
     }
 
-    fn detect(&mut self, image: &RgbImage) -> Result<Vec<PixelBox>> {
+    fn detect(&mut self, image: &RgbImage, limit: u32) -> Result<Vec<PixelBox>> {
         let (width, height) = image.dimensions();
-        let (det_w, det_h) = det_size(width, height, self.config.det_limit_side_len);
+        let (det_w, det_h) = det_size(width, height, limit);
         let resized = imageops::resize(image, det_w, det_h, imageops::FilterType::Triangle);
         let input = OrtTensorInput {
             name: input_name(&self.det, "x"),

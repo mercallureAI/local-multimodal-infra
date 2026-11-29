@@ -698,6 +698,10 @@ pub enum InferenceInput {
     },
     OcrLines {
         image: FileRef,
+        /// The longer side the image is scaled down to for text detection
+        /// (the model's default when absent).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_side: Option<u32>,
     },
     DepthEstimate {
         image: FileRef,
@@ -725,7 +729,7 @@ impl InferenceInput {
                 .chain(documents.iter_mut().flat_map(|doc| doc.pages.iter_mut()))
                 .collect(),
             Self::ObjectDetect { image }
-            | Self::OcrLines { image }
+            | Self::OcrLines { image, .. }
             | Self::DepthEstimate { image, .. }
             | Self::ImageNsfw { image } => vec![image],
             Self::TtsSynthesize {
