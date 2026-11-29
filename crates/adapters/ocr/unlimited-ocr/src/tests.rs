@@ -65,6 +65,45 @@ fn buckets_are_powers_of_two() {
     assert_eq!(bucket_region(2048, 512), 2048);
 }
 
+#[test]
+fn documents_share_a_cache_unless_a_long_one_costs_rows() {
+    let geometry = Geometry {
+        block: 32,
+        local_window: 128,
+        ring: 128,
+        min_blocks: 16,
+    };
+    let settings = |max_batch| Settings {
+        max_new_tokens_per_page: 8192,
+        max_batch,
+        max_batch_slots: 16384,
+        max_pages_per_document: 32,
+        max_pages_per_request: 256,
+        max_page_tokens: 8192,
+        cuda_graph: true,
+        vision_mode: OcrVisionMode::Auto,
+    };
+    let groups = |regions: &[usize], max_batch| {
+        cache_groups(regions, &geometry, &settings(max_batch))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    // Five one-page documents and a 5-page one (capacity 2176: 7 rows fit,
+    // 4 in powers of two): one cache would give them 4 rows of 8.
+    assert_eq!(
+        groups(&[512, 512, 512, 512, 512, 2048], 8),
+        [(512, vec![0, 1, 2, 3, 4]), (2048, vec![5])]
+    );
+    // Three documents get 4 rows either way: one cache.
+    assert_eq!(groups(&[512, 1024, 2048], 8), [(2048, vec![0, 1, 2])]);
+    // max_batch 3 gives 2 rows at most, which the largest cache allows too.
+    assert_eq!(groups(&[512, 1024, 2048], 3), [(2048, vec![0, 1, 2])]);
+    // A document too long for more than one row keeps the others apart.
+    assert_eq!(groups(&[512, 16384], 8), [(512, vec![0]), (16384, vec![1])]);
+    assert_eq!(groups(&[16384], 8), [(16384, vec![0])]);
+    assert!(groups(&[], 8).is_empty());
+}
+
 fn limits() -> Limits {
     Limits {
         max_page_tokens: 6,

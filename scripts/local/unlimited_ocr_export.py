@@ -1045,7 +1045,9 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
                 if len(raw) < inline_below:
                     used.add(init.name)
                     continue
-                digest = hashlib.sha256(raw).hexdigest()
+                # The bytes with their type and shape: equal bytes of another
+                # shape are another tensor.
+                digest = hashlib.sha256(f"{init.data_type}:{list(init.dims)}:".encode() + raw).hexdigest()
                 owner = by_digest.get(digest)
                 if owner is not None and owner not in used:
                     name = owner
@@ -1168,18 +1170,21 @@ def cmd_export(args: argparse.Namespace) -> int:
     # failure still knows what the graphs it does not rewrite contain.
     manifest_path = out / "manifest.json"
     previous = out / "manifest.json.previous"
-    if manifest_path.is_file():
-        manifest_path.replace(previous)
-    old = json.loads(previous.read_text(encoding="utf-8")) if previous.is_file() else None
-    if old is None and set(args.graphs) != {"vision", "llm"}:
-        raise SystemExit(f"{out} has no manifest: export every graph (no --graphs)")
     # Graphs a failed run had started to rewrite: the old manifest no longer
-    # describes them, so a partial run must rewrite them too.
+    # describes them, so a partial run must rewrite them too. (With a
+    # manifest in place, the last run finished.)
     pending_path = out / "export.pending.json"
+    if manifest_path.is_file():
+        pending_path.unlink(missing_ok=True)
     pending = set(json.loads(pending_path.read_text())) if pending_path.is_file() else set()
     stale = pending - set(args.graphs)
     if stale:
         raise SystemExit(f"a failed export left {sorted(stale)} half written: export them too (--graphs ...)")
+    if not manifest_path.is_file() and not previous.is_file() and set(args.graphs) != {"vision", "llm"}:
+        raise SystemExit(f"{out} has no manifest: export every graph (no --graphs)")
+    if manifest_path.is_file():
+        manifest_path.replace(previous)
+    old = json.loads(previous.read_text(encoding="utf-8")) if previous.is_file() else None
     pending_path.write_text(json.dumps(sorted(pending | set(args.graphs))))
     started = time.time()
     model, _ = load_upstream(source)

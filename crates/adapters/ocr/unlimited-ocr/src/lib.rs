@@ -649,34 +649,14 @@ impl UnlimitedOcrAdapter {
                 Sequence::new(&runtime, &self.instruction, &counts, limits)
             })
             .collect::<Vec<_>>();
-        // One cache for all when it has a row for each document (up to
-        // max_batch); otherwise groups of one cache size each, so one long
-        // document does not leave the short ones fewer rows than they could
-        // have.
         let min_region = geometry.min_blocks * geometry.block;
-        let region_of = |sequence: &Sequence| {
-            bucket_region(geometry.region([sequence.block_region]), min_region)
-        };
-        let rows_for = |region: usize, documents: usize| {
-            bucket_rows(
-                documents,
-                settings
-                    .max_batch
-                    .min(settings.max_batch_slots / geometry.capacity(region))
-                    .max(1),
-            )
-        };
-        let merged = sequences.iter().map(region_of).max().unwrap_or(min_region);
-        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
-        // (Rows come in powers of two: compare with what the documents would
-        // get with no slot budget at all.)
-        if rows_for(merged, sequences.len()) >= bucket_rows(sequences.len(), settings.max_batch) {
-            groups.insert(merged, (0..sequences.len()).collect());
-        } else {
-            for (index, sequence) in sequences.iter().enumerate() {
-                groups.entry(region_of(sequence)).or_default().push(index);
-            }
-        }
+        let regions = sequences
+            .iter()
+            .map(|sequence| bucket_region(geometry.region([sequence.block_region]), min_region))
+            .collect::<Vec<_>>();
+        let groups = cache_groups(&regions, &geometry, &settings);
+        let rows_for =
+            |region: usize, documents: usize| group_rows(region, documents, &geometry, &settings);
 
         // Per sequence: where the repetition check starts, when it last ran,
         // and whether it ended on a loop to retry.
@@ -1262,6 +1242,42 @@ fn page_token_counts(
             _ => runtime.image_tokens_per_page,
         })
         .collect()
+}
+
+/// Cache rows for `documents` documents in a cache of block region `region`.
+fn group_rows(region: usize, documents: usize, geometry: &Geometry, settings: &Settings) -> usize {
+    bucket_rows(
+        documents,
+        settings
+            .max_batch
+            .min(settings.max_batch_slots / geometry.capacity(region))
+            .max(1),
+    )
+}
+
+/// The documents (by index) to decode in each cache, by block region: one
+/// cache for all when it gives them as many rows as they could get with no
+/// slot budget (rows come in powers of two, up to max_batch); otherwise a
+/// group per region, so one long document does not leave the short ones fewer
+/// rows than they could have.
+fn cache_groups(
+    regions: &[usize],
+    geometry: &Geometry,
+    settings: &Settings,
+) -> BTreeMap<usize, Vec<usize>> {
+    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    let Some(&merged) = regions.iter().max() else {
+        return groups;
+    };
+    let n = regions.len();
+    if group_rows(merged, n, geometry, settings) >= bucket_rows(n, settings.max_batch) {
+        groups.insert(merged, (0..n).collect());
+    } else {
+        for (index, &region) in regions.iter().enumerate() {
+            groups.entry(region).or_default().push(index);
+        }
+    }
+    groups
 }
 
 /// The image token count of a gundam page with the largest tile grid.
