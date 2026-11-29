@@ -54,8 +54,10 @@ fn standard_mcp_router(
     auth: ApiAuth,
 ) -> Router {
     let server = StandardMcpServer { state, access };
-    let mut config = StreamableHttpServerConfig::default();
-    config.stateful_mode = false;
+    let config = StreamableHttpServerConfig {
+        stateful_mode: false,
+        ..Default::default()
+    };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),

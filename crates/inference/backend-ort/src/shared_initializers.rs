@@ -372,8 +372,10 @@ fn host_value(range: &InitializerRange, bytes: &[u8]) -> Result<DynValue> {
 
 fn le_values<const N: usize, T>(bytes: &[u8], convert: impl Fn([u8; N]) -> T) -> Vec<T> {
     bytes
-        .chunks_exact(N)
-        .map(|chunk| convert(chunk.try_into().expect("exact chunk")))
+        .as_chunks::<N>()
+        .0
+        .iter()
+        .map(|chunk| convert(*chunk))
         .collect()
 }
 

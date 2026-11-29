@@ -733,6 +733,7 @@ impl IndexTtsAdapter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_e_loop_resident(
         &mut self,
         request_id: Uuid,
@@ -1386,7 +1387,7 @@ impl TokenDegenerationObserver {
         if self.rolling.len() > TOKEN_AUDIT_WINDOW {
             self.rolling.pop_front();
         }
-        self.total % TOKEN_AUDIT_WINDOW == 0
+        self.total.is_multiple_of(TOKEN_AUDIT_WINDOW)
     }
 
     pub(crate) fn snapshot(&self) -> TokenDegenerationSnapshot {
@@ -1472,7 +1473,7 @@ pub(crate) fn checked_decode_budget(
     (max_generate_length > 0)
         .then_some(max_generate_length)
         .ok_or_else(|| {
-            InfraError::Backend(format!("IndexTTS max-new-token budget must be positive"))
+            InfraError::Backend("IndexTTS max-new-token budget must be positive".to_string())
         })
 }
 

@@ -67,11 +67,11 @@ runtime:
   idle_ttl_sec: 300                # unload after this long unused
 resources:
   min_ram_mb: 1536
-  min_vram_mb: 0
+  min_vram_mb: 0                   # free GPU memory to make before loading (see below)
 load_policy:
   lazy: true                       # load on first request
-  evictable: true
-  pin: false
+  evictable: true                  # may be unloaded to make GPU room for another model
+  pin: false                       # true: never unloaded for GPU room
 metadata:                          # adapter-specific knobs, listed in each model doc
   auto_select: false               # only when a request names the model
 ```
@@ -81,6 +81,14 @@ metadata:                          # adapter-specific knobs, listed in each mode
   provider fails a one-time probe, runs everything on the CPU. If a model's
   CUDA session fails to load, the next provider is tried. Models marked
   "CUDA only" below refuse the CPU rather than give wrong results.
+- **GPU memory.** Models stay loaded until `idle_ttl_sec` passes unused. When a
+  CUDA model is about to load, the worker reads the GPU's free memory (NVML)
+  and unloads idle models, least recently used first (never a busy, pinned or
+  `evictable: false` one), until `min_vram_mb` is free and at most the worker's
+  `runtime.memory_pressure_threshold` (0.85) of the GPU is in use. A request
+  that fails on a GPU allocation anyway is retried once after more idle models
+  were unloaded (not when it already streamed output). On a 12 GB GPU,
+  IndexTTS-2.5, Qwen3 chat and Unlimited-OCR-2 (4 GB or more each) take turns.
 - **Default model of a task.** A request that names no model gets an enabled
   model of that task kind, never one with `metadata.auto_select: false`.
 - **Overriding.** Edit the YAML, or add another spec file with the same `id`:

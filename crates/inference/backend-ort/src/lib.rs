@@ -420,6 +420,10 @@ impl OrtTensorData {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::F32(data) => data.len(),
@@ -933,7 +937,7 @@ impl RealSession {
                 .with_execution_providers([cuda.build().error_on_failure()])
                 .map_err(map_ort_err)?;
             let builder = Self::apply_extras(builder, extras)?;
-            return Self::load_with_builder(builder, model_path);
+            Self::load_with_builder(builder, model_path)
         }
 
         #[cfg(not(feature = "cuda"))]

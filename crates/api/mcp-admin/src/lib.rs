@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+// async_trait marks the generated methods #[must_use] on a must_use future.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait AdminApi: Send + Sync + 'static {
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;

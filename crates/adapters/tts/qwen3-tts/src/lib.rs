@@ -432,8 +432,10 @@ mod tests {
         let mut rng = Rng::new(7);
         let n = 200_000;
         let mean = (0..n).map(|_| rng.gumbel() as f64).sum::<f64>() / n as f64;
-        // Euler-Mascheroni constant.
-        assert!((mean - 0.5772).abs() < 0.01, "mean {mean}");
+        assert!(
+            (mean - std::f64::consts::EULER_GAMMA).abs() < 0.01,
+            "mean {mean}"
+        );
     }
 
     /// `LOCAL_QWEN3_TTS_MODEL_DIR` + `LOCAL_QWEN3_TTS_REFERENCE`

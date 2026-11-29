@@ -1095,6 +1095,7 @@ impl ControllerState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn signed_asset_url(
         &self,
         operation: AssetUrlOperation,
@@ -1145,6 +1146,7 @@ impl ControllerState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn asset_signature(
         &self,
         operation: AssetUrlOperation,

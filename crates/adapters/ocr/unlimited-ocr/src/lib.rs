@@ -1166,6 +1166,13 @@ impl UnlimitedOcrAdapter {
 }
 
 impl UnlimitedOcrAdapter {
+    /// Gives the cache and its decode session back (the next request makes
+    /// new ones): what an idle model holds beyond its weights.
+    pub fn release_idle_cache(&mut self) {
+        self.cache = None;
+        self.graph_decoder = None;
+    }
+
     /// A decode session of fixed shapes for a new cache.
     fn load_graph_decoder(
         &mut self,

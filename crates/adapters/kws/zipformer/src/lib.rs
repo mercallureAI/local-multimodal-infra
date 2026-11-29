@@ -490,7 +490,7 @@ impl KeywordSpotter {
             ));
         };
         let dim = *encoder_out.shape.last().unwrap_or(&0);
-        let out_frames = if dim == 0 { 0 } else { frames.len() / dim };
+        let out_frames = frames.len().checked_div(dim).unwrap_or(0);
         let frames_per_out = self.shift / out_frames.max(1);
         self.frame_ms = frames_per_out * 1000 * FRAME_SHIFT / SAMPLE_RATE;
         for (t, frame) in frames.chunks(dim.max(1)).enumerate() {

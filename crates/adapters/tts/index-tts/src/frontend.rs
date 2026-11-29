@@ -66,9 +66,9 @@ pub fn normalize_text_with(
         _ => text,
     };
     let map = if use_chinese_rules {
-        &ZH_CHAR_REP_MAP[..]
+        ZH_CHAR_REP_MAP
     } else {
-        &CHAR_REP_MAP[..]
+        CHAR_REP_MAP
     };
     let (text, time_colons) = save_time_colons(&text);
     let text = separate_zh_punctuation_before_ascii(&text);
@@ -418,7 +418,7 @@ pub(crate) fn official_placeholder_suffix(index: usize) -> String {
     let mut chars = Vec::new();
     loop {
         chars.push(char::from_u32('a' as u32 + (n % 26) as u32).expect("ascii"));
-        n = n / 26;
+        n /= 26;
         if n == 0 {
             break;
         }
@@ -549,17 +549,17 @@ pub(crate) fn collect_english_sentences(line: &str) -> Vec<String> {
         let start = i;
         i += 1;
         while i < chars.len() {
-            if chars[i].is_ascii_alphabetic() || chars[i] == '-' {
-                i += 1;
-            } else if chars[i].is_ascii_whitespace()
-                && chars
-                    .get(i + 1)
-                    .is_some_and(|next| next.is_ascii_alphabetic() || *next == '-')
-            {
-                i += 1;
-            } else {
+            // A letter or hyphen, or a space before one, continues the sentence.
+            let continues = chars[i].is_ascii_alphabetic()
+                || chars[i] == '-'
+                || (chars[i].is_ascii_whitespace()
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic() || *next == '-'));
+            if !continues {
                 break;
             }
+            i += 1;
         }
         out.push(chars[start..i].iter().collect());
     }
@@ -770,10 +770,7 @@ pub(crate) fn normalize_pinyin_base(base: &str, tone: char) -> Option<String> {
     if base.is_empty() || !base.chars().all(is_pinyin_base_char) {
         return None;
     }
-    let mut normalized = base
-        .to_ascii_lowercase()
-        .replace('ü', "v")
-        .replace('Ü', "v");
+    let mut normalized = base.to_ascii_lowercase().replace(['ü', 'Ü'], "v");
     if let Some(initial) = normalized.chars().next() {
         if matches!(initial, 'j' | 'q' | 'x') && normalized[initial.len_utf8()..].starts_with('u') {
             let initial_len = initial.len_utf8();

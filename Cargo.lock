@@ -1774,6 +1774,7 @@ name = "local-hardware"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libloading",
  "local-core",
  "sysinfo",
 ]
@@ -1841,6 +1842,7 @@ dependencies = [
  "local-backend-ort",
  "local-core",
  "local-error",
+ "local-hardware",
  "serde",
  "serde_json",
  "tokio",

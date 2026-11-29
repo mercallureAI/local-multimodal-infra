@@ -14,4 +14,8 @@ runtime:
   # Unload loaded model/adapters/ORT sessions after 10 minutes idle.
   idle_ttl_sec: 600
   min_residency_sec: 0
+  # GPU memory pressure: before a CUDA model loads, idle evictable models are
+  # unloaded (least recently used first) until the GPU has the model's
+  # resources.min_vram_mb free and at most this share of it in use; a request
+  # that fails on a GPU allocation is retried once after the same eviction.
   memory_pressure_threshold: 0.85

@@ -550,7 +550,7 @@ fn python_tables(data: &PossegData) -> &'static PythonTables {
                     .collect()
             })
             .collect();
-        const LETTER: [u8; NUM_POS] = [b'B', b'M', b'E', b'S'];
+        const LETTER: [u8; NUM_POS] = *b"BMES";
         let key = |s: usize| (LETTER[state_pos(s)], data.tag_str(state_tag(s)));
         let mut order: Vec<usize> = (0..NUM_STATES).collect();
         order.sort_by(|&a, &b| key(a).cmp(&key(b)));

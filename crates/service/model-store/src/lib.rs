@@ -1272,7 +1272,6 @@ fn parse_download_state(state: &str) -> Result<DownloadState> {
 
 struct ExpectedDownload {
     artifact: String,
-    kind: ArtifactKind,
     path: PathBuf,
     sha256: Option<String>,
     size: Option<u64>,
@@ -1322,14 +1321,12 @@ fn expected_downloads(spec: &ModelSpec) -> Vec<ExpectedDownload> {
         match artifact.kind {
             ArtifactKind::Local => expected.push(ExpectedDownload {
                 artifact: format!("local:{index}"),
-                kind: artifact.kind,
                 path: artifact.path.clone(),
                 sha256: artifact.sha256.clone(),
                 size: artifact.size,
             }),
             ArtifactKind::Url => expected.push(ExpectedDownload {
                 artifact: format!("url:{index}"),
-                kind: artifact.kind,
                 path: artifact.path.clone(),
                 sha256: artifact.sha256.clone(),
                 size: artifact.size,
@@ -1337,7 +1334,6 @@ fn expected_downloads(spec: &ModelSpec) -> Vec<ExpectedDownload> {
             ArtifactKind::HuggingFace => {
                 expected.extend(artifact.files.iter().map(|file| ExpectedDownload {
                     artifact: format!("hf:{index}:{file}"),
-                    kind: artifact.kind,
                     path: hf_target_path(artifact, file),
                     sha256: artifact.sha256.clone(),
                     size: None,

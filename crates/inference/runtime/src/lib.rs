@@ -225,13 +225,45 @@ impl RuntimeManager {
         events: Option<mpsc::Sender<InferenceEvent>>,
         text: Option<std::sync::mpsc::Receiver<TextPiece>>,
     ) -> Result<InferenceOutput> {
+        // A GPU allocation that failed (other models hold the memory) is
+        // tried once more after idle models made room, unless the request
+        // already produced output or reads streamed text (neither can be
+        // replayed).
+        let retry = text.is_none().then(|| (task.clone(), events.clone()));
+        let (result, produced) = self.infer_attempt(task, events, text).await;
+        let Err(err) = &result else {
+            return result;
+        };
+        let Some((task, events)) = retry.filter(|_| !produced && is_gpu_out_of_memory(err)) else {
+            return result;
+        };
+        let Ok(spec) = self.resolve_spec(&task) else {
+            return result;
+        };
+        if self.make_gpu_room(&spec, 1).await == 0 {
+            return result;
+        }
+        tracing::info!(model_id = spec.id, "retrying after GPU memory was freed");
+        self.infer_attempt(task, events, None).await.0
+    }
+
+    /// One inference; also whether it produced any output event.
+    async fn infer_attempt(
+        &self,
+        task: InferenceTask,
+        events: Option<mpsc::Sender<InferenceEvent>>,
+        text: Option<std::sync::mpsc::Receiver<TextPiece>>,
+    ) -> (Result<InferenceOutput>, bool) {
         let total_started = Instant::now();
         let started_at_ms = recent::now_ms();
         let kind = serde_json::to_value(task.kind)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
-        let spec = self.resolve_spec(&task)?;
+        let spec = match self.resolve_spec(&task) {
+            Ok(spec) => spec,
+            Err(err) => return (Err(err), false),
+        };
         let model_id = spec.id.clone();
         let slot = {
             let mut loaded = self.loaded.lock().await;
@@ -243,14 +275,21 @@ impl RuntimeManager {
 
         let queued = QueuedGuard::new(self.queued_jobs.clone());
         let queue_started = Instant::now();
-        let permit = slot
-            .admission
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| InfraError::Runtime(format!("model `{model_id}` admission closed")))?;
+        let permit = match slot.admission.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                let err = InfraError::Runtime(format!("model `{model_id}` admission closed"));
+                return (Err(err), false);
+            }
+        };
         let queue_wait = queue_started.elapsed();
         queued.finish();
+        // About to load: make room on the GPU first (this slot is ours, so
+        // its entry cannot change meanwhile).
+        let needs_load = slot.entry.try_lock().is_ok_and(|entry| entry.is_none());
+        if needs_load {
+            self.make_gpu_room(&spec, 0).await;
+        }
         let active = ActiveGuard::new(self.active_jobs.clone());
         let request_id = task.id;
         let completed_model_id = model_id.clone();
@@ -314,7 +353,8 @@ impl RuntimeManager {
             result
         })
         .await
-        .map_err(|err| InfraError::Runtime(format!("model inference task failed: {err}")))?;
+        .map_err(|err| InfraError::Runtime(format!("model inference task failed: {err}")))
+        .and_then(|result| result);
         tracing::info!(
             request_id = %request_id,
             model_id = completed_model_id,
@@ -345,7 +385,98 @@ impl RuntimeManager {
             stages_ms,
             ok: result.is_ok(),
         });
-        result
+        (result, s.2.is_some())
+    }
+
+    /// Unloads idle models (least recently used first; not busy, pinned or
+    /// non-evictable ones) until the GPU has the free memory `spec` needs:
+    /// its `min_vram_mb`, and at least `1 - memory_pressure_threshold` of the
+    /// GPU. `at_least` evictions happen even when the numbers look fine (an
+    /// allocation failed anyway). Returns how many were unloaded. Nothing
+    /// happens for a model without CUDA or without NVML.
+    async fn make_gpu_room(&self, spec: &ModelSpec, at_least: usize) -> usize {
+        let uses_cuda = effective_load_spec(spec)
+            .runtime
+            .provider_order
+            .iter()
+            .any(|provider| provider.eq_ignore_ascii_case("cuda"));
+        if !uses_cuda {
+            return 0;
+        }
+        let Some(memory) = local_hardware::gpu_memory(0) else {
+            return 0;
+        };
+        let headroom = (memory.total_mb as f64
+            * (1.0 - f64::from(self.config.memory_pressure_threshold.clamp(0.0, 1.0))))
+            as u64;
+        let need_mb = spec.resources.min_vram_mb.max(headroom);
+        let mut evicted = 0;
+        let mut free_mb = memory.free_mb;
+        while free_mb < need_mb || evicted < at_least {
+            let Some((id, entry)) = self.take_least_recent_idle(&spec.id).await else {
+                break;
+            };
+            tracing::info!(
+                model_id = id,
+                for_model = spec.id,
+                free_mb,
+                need_mb,
+                "unloading idle model to free GPU memory"
+            );
+            // ORT session destruction can be expensive: not on the runtime.
+            let _ = tokio::task::spawn_blocking(move || drop(entry)).await;
+            release_free_heap("model evicted");
+            evicted += 1;
+            free_mb = local_hardware::gpu_memory(0).map_or(free_mb, |m| m.free_mb);
+        }
+        if free_mb < need_mb {
+            tracing::warn!(
+                model_id = spec.id,
+                free_mb,
+                need_mb,
+                "not enough free GPU memory and no idle model left to unload"
+            );
+        }
+        evicted
+    }
+
+    /// Takes the loaded entry of the least recently used idle model other
+    /// than `except` that may be evicted (none busy, queued, pinned or
+    /// `evictable: false`).
+    async fn take_least_recent_idle(&self, except: &str) -> Option<(String, LoadedEntry)> {
+        let mut candidates = Vec::new();
+        for (id, slot) in self.slot_snapshot().await {
+            if id == except {
+                continue;
+            }
+            let evictable = self
+                .specs
+                .get(&id)
+                .is_some_and(|spec| spec.load_policy.evictable && !spec.load_policy.pin);
+            if !evictable {
+                continue;
+            }
+            let Ok(entry) = slot.entry.try_lock() else {
+                continue;
+            };
+            if let Some(entry) = entry.as_ref().filter(|e| e.state == ModelState::Idle) {
+                candidates.push((entry.last_used, id, slot.clone()));
+            }
+        }
+        candidates.sort_by_key(|(last_used, _, _)| *last_used);
+        for (_, id, slot) in candidates {
+            // Holding admission keeps new requests out while it goes.
+            let Ok(_permit) = slot.admission.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Ok(mut entry) = slot.entry.try_lock() else {
+                continue;
+            };
+            if entry.as_ref().is_some_and(|e| e.state == ModelState::Idle) {
+                return entry.take().map(|entry| (id, entry));
+            }
+        }
+        None
     }
 
     pub fn spawn_idle_maintenance_loop(self: Arc<Self>) -> IdleMaintenanceLoopHandle {
@@ -473,15 +604,7 @@ impl RuntimeManager {
             // What the unloaded sessions freed stays in malloc's arenas otherwise.
             release_free_heap("model unloaded");
         }
-        self.note_memory_pressure_policy();
         Ok(())
-    }
-
-    fn note_memory_pressure_policy(&self) {
-        tracing::trace!(
-            threshold = self.config.memory_pressure_threshold,
-            "memory-pressure eviction policy is configured but passive in this MVP; idle cache release and model TTL unloading are the active maintenance mechanisms"
-        );
     }
 
     fn resolve_spec(&self, task: &InferenceTask) -> Result<ModelSpec> {
@@ -512,6 +635,20 @@ impl RuntimeManager {
                 reason: format!("no enabled model supports task {:?}", task.kind),
             })
     }
+}
+
+/// Whether an error is a failed GPU allocation (ONNX Runtime's arena or a
+/// CUDA call).
+fn is_gpu_out_of_memory(err: &InfraError) -> bool {
+    let message = err.to_string();
+    [
+        "Failed to allocate memory",
+        "out of memory",
+        "CUDA_ERROR_OUT_OF_MEMORY",
+        "cudaErrorMemoryAllocation",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn infer_model_catching_panic(
@@ -628,30 +765,34 @@ impl LoadedEntry {
         );
         let model = match spec.adapter {
             #[cfg(feature = "detect")]
-            AdapterKind::Yolo => LoadedModel::Yolo(YoloAdapter::load(&spec)?),
+            AdapterKind::Yolo => LoadedModel::Yolo(Box::new(YoloAdapter::load(&spec)?)),
             #[cfg(feature = "detect")]
             AdapterKind::DepthAnythingV2 => {
-                LoadedModel::DepthAnythingV2(DepthAnythingAdapter::load(&spec)?)
+                LoadedModel::DepthAnythingV2(Box::new(DepthAnythingAdapter::load(&spec)?))
             }
             #[cfg(feature = "asr")]
             AdapterKind::SenseVoiceAsr => {
-                LoadedModel::SenseVoiceAsr(SenseVoiceAsrAdapter::load(&spec)?)
+                LoadedModel::SenseVoiceAsr(Box::new(SenseVoiceAsrAdapter::load(&spec)?))
             }
             #[cfg(feature = "asr")]
             AdapterKind::FunAsrNano => {
                 LoadedModel::FunAsrNano(Box::new(FunAsrNanoAdapter::load(&spec)?))
             }
             #[cfg(feature = "tts")]
-            AdapterKind::IndexTts => LoadedModel::IndexTts(IndexTtsAdapter::load(&spec)?),
+            AdapterKind::IndexTts => LoadedModel::IndexTts(Box::new(IndexTtsAdapter::load(&spec)?)),
             #[cfg(feature = "tts")]
-            AdapterKind::IndexTts2 => LoadedModel::IndexTts2(IndexTts2Adapter::load(&spec)?),
+            AdapterKind::IndexTts2 => {
+                LoadedModel::IndexTts2(Box::new(IndexTts2Adapter::load(&spec)?))
+            }
             #[cfg(feature = "tts")]
             AdapterKind::Qwen3Tts => LoadedModel::Qwen3Tts(Box::new(Qwen3TtsAdapter::load(&spec)?)),
             #[cfg(feature = "embedding")]
-            AdapterKind::E5Embedding => LoadedModel::E5Embedding(E5EmbeddingAdapter::load(&spec)?),
+            AdapterKind::E5Embedding => {
+                LoadedModel::E5Embedding(Box::new(E5EmbeddingAdapter::load(&spec)?))
+            }
             #[cfg(feature = "rerank")]
             AdapterKind::MmarcoReranker => {
-                LoadedModel::MmarcoReranker(MmarcoRerankerAdapter::load(&spec)?)
+                LoadedModel::MmarcoReranker(Box::new(MmarcoRerankerAdapter::load(&spec)?))
             }
             #[cfg(feature = "chat")]
             AdapterKind::Qwen3Chat => {
@@ -662,13 +803,15 @@ impl LoadedEntry {
                 LoadedModel::UnlimitedOcr(Box::new(UnlimitedOcrAdapter::load(&spec)?))
             }
             #[cfg(feature = "ocr")]
-            AdapterKind::Ppocrv5Mobile => LoadedModel::Ppocrv5Mobile(PpocrAdapter::load(&spec)?),
+            AdapterKind::Ppocrv5Mobile => {
+                LoadedModel::Ppocrv5Mobile(Box::new(PpocrAdapter::load(&spec)?))
+            }
             #[cfg(feature = "moderation")]
             AdapterKind::Qwen3Guard => {
                 LoadedModel::Qwen3Guard(Box::new(Qwen3GuardAdapter::load(&spec)?))
             }
             #[cfg(feature = "moderation")]
-            AdapterKind::NsfwVit => LoadedModel::NsfwVit(NsfwVitAdapter::load(&spec)?),
+            AdapterKind::NsfwVit => LoadedModel::NsfwVit(Box::new(NsfwVitAdapter::load(&spec)?)),
             AdapterKind::VoiceCascade => {
                 return Err(InfraError::Unsupported(format!(
                     "model `{}` is a realtime voice pipeline, served over /v1/realtime",
@@ -775,7 +918,7 @@ fn effective_provider_order_for_model(
             "directml" => "dml",
             provider => provider,
         };
-        if available && validated.iter().any(|candidate| *candidate == canonical) {
+        if available && validated.contains(&canonical) {
             effective.push(canonical.to_string());
         }
     }
@@ -823,33 +966,33 @@ fn validated_runtime_providers_for_model(model_id: &str) -> Option<&'static [&'s
 #[derive(Debug)]
 enum LoadedModel {
     #[cfg(feature = "detect")]
-    Yolo(YoloAdapter),
+    Yolo(Box<YoloAdapter>),
     #[cfg(feature = "detect")]
-    DepthAnythingV2(DepthAnythingAdapter),
+    DepthAnythingV2(Box<DepthAnythingAdapter>),
     #[cfg(feature = "asr")]
-    SenseVoiceAsr(SenseVoiceAsrAdapter),
+    SenseVoiceAsr(Box<SenseVoiceAsrAdapter>),
     #[cfg(feature = "asr")]
     FunAsrNano(Box<FunAsrNanoAdapter>),
     #[cfg(feature = "tts")]
-    IndexTts(IndexTtsAdapter),
+    IndexTts(Box<IndexTtsAdapter>),
     #[cfg(feature = "tts")]
-    IndexTts2(IndexTts2Adapter),
+    IndexTts2(Box<IndexTts2Adapter>),
     #[cfg(feature = "tts")]
     Qwen3Tts(Box<Qwen3TtsAdapter>),
     #[cfg(feature = "embedding")]
-    E5Embedding(E5EmbeddingAdapter),
+    E5Embedding(Box<E5EmbeddingAdapter>),
     #[cfg(feature = "rerank")]
-    MmarcoReranker(MmarcoRerankerAdapter),
+    MmarcoReranker(Box<MmarcoRerankerAdapter>),
     #[cfg(feature = "chat")]
     Qwen3Chat(Box<Qwen3ChatAdapter>),
     #[cfg(feature = "ocr")]
     UnlimitedOcr(Box<UnlimitedOcrAdapter>),
     #[cfg(feature = "ocr")]
-    Ppocrv5Mobile(PpocrAdapter),
+    Ppocrv5Mobile(Box<PpocrAdapter>),
     #[cfg(feature = "moderation")]
     Qwen3Guard(Box<Qwen3GuardAdapter>),
     #[cfg(feature = "moderation")]
-    NsfwVit(NsfwVitAdapter),
+    NsfwVit(Box<NsfwVitAdapter>),
     #[cfg(test)]
     Test {
         cache_releases: Arc<std::sync::atomic::AtomicUsize>,
@@ -1046,6 +1189,11 @@ impl LoadedModel {
             #[cfg(test)]
             LoadedModel::Test { cache_releases, .. } => {
                 cache_releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            #[cfg(feature = "ocr")]
+            LoadedModel::UnlimitedOcr(adapter) => {
+                tracing::debug!(model_id, "releasing the idle OCR cache");
+                adapter.release_idle_cache();
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -1324,6 +1472,8 @@ mod tests {
         assert!(Arc::ptr_eq(&canonical, &observed_by_inference));
     }
 
+    // Holding the entry's lock across the await is the point of the test.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn state_queries_never_wait_for_busy_entry_mutex() {
         let runtime = RuntimeManager::new(Vec::new(), RuntimeManagerConfig::default());
@@ -1598,6 +1748,75 @@ mod tests {
 
     fn test_loaded_entry_with_state(last_used: Instant, state: ModelState) -> Arc<ModelSlot> {
         test_loaded_entry_with_state_and_counter(last_used, state, Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[tokio::test]
+    async fn gpu_room_takes_the_least_recent_idle_evictable_model() {
+        let spec = |id: &str, evictable: bool, pin: bool| {
+            let mut spec = test_spec(id, AdapterKind::Yolo, true, PathBuf::from("unused"));
+            spec.load_policy.evictable = evictable;
+            spec.load_policy.pin = pin;
+            spec
+        };
+        let runtime = RuntimeManager::new(
+            vec![
+                spec("old", true, false),
+                spec("newer", true, false),
+                spec("busy", true, false),
+                spec("pinned", true, true),
+                spec("kept", false, false),
+                spec("asking", true, false),
+            ],
+            test_runtime_config(50, 500, 0),
+        );
+        let now = Instant::now();
+        let entry = |age_ms: u64, state: ModelState| {
+            test_loaded_entry_with_state_and_counter(
+                now - Duration::from_millis(age_ms),
+                state,
+                Arc::new(AtomicUsize::new(0)),
+            )
+        };
+        {
+            let mut loaded = runtime.loaded.lock().await;
+            loaded.insert("old".to_string(), entry(500, ModelState::Idle));
+            loaded.insert("newer".to_string(), entry(100, ModelState::Idle));
+            loaded.insert("busy".to_string(), entry(900, ModelState::Busy));
+            loaded.insert("pinned".to_string(), entry(950, ModelState::Idle));
+            loaded.insert("kept".to_string(), entry(990, ModelState::Idle));
+            loaded.insert("asking".to_string(), entry(999, ModelState::Idle));
+        }
+        // Oldest first, never the busy, pinned, non-evictable or asking model.
+        let first = runtime
+            .take_least_recent_idle("asking")
+            .await
+            .map(|(id, _)| id);
+        assert_eq!(first.as_deref(), Some("old"));
+        let second = runtime
+            .take_least_recent_idle("asking")
+            .await
+            .map(|(id, _)| id);
+        assert_eq!(second.as_deref(), Some("newer"));
+        assert!(runtime.take_least_recent_idle("asking").await.is_none());
+        // The evicted slots stay (empty) and reload on their next request.
+        let loaded = runtime.loaded_models().await;
+        assert!(!loaded.contains(&"old".to_string()) && loaded.contains(&"busy".to_string()));
+    }
+
+    #[test]
+    fn gpu_out_of_memory_errors_are_recognized() {
+        let arena = InfraError::Backend(
+            "Non-zero status code returned while running Einsum node. Status Message: \
+             BFCArena::AllocateRawInternal Failed to allocate memory for requested buffer"
+                .to_string(),
+        );
+        assert!(is_gpu_out_of_memory(&arena));
+        assert!(is_gpu_out_of_memory(&InfraError::Backend(
+            "CUDA failure 2: out of memory".into()
+        )));
+        assert!(!is_gpu_out_of_memory(&InfraError::BadRequest(
+            "no pages".into()
+        )));
     }
 
     fn test_loaded_entry_with_state_and_counter(

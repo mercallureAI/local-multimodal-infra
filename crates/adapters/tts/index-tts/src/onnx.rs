@@ -613,7 +613,7 @@ pub(crate) fn hidden_rows_and_width(
         ))),
         _ if !shape.is_empty() => {
             let hidden = *shape.last().unwrap_or(&0);
-            if hidden > 0 && data_len % hidden == 0 {
+            if hidden > 0 && data_len.is_multiple_of(hidden) {
                 Ok((data_len / hidden, hidden))
             } else {
                 Err(InfraError::NeedImplementation(format!(

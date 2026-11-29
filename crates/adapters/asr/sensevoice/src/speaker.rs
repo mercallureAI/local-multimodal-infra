@@ -178,7 +178,7 @@ fn decode_embedding_batch(mut data: Vec<f32>, batch: usize) -> Result<Vec<Vec<f3
         )));
     }
     let mut embeddings = Vec::with_capacity(batch);
-    for embedding in data.chunks_exact_mut(192) {
+    for embedding in data.as_chunks_mut::<192>().0 {
         normalize(embedding);
         embeddings.push(embedding.to_vec());
     }

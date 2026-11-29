@@ -132,9 +132,10 @@
       # $NVIDIA_CTK_LIBCUDA_DIR or /run/opengl-driver/lib, and writes an
       # ld.so.cache that Nix's loader does not read: the worker starts
       # through a wrapper that puts them on LD_LIBRARY_PATH.
-      # When the runtime's ldconfig left no libcuda.so.1 link (only
-      # libcuda.so.<driver version>), the wrapper makes one in /tmp; when there
-      # is no libcuda at all, it says so (models would run on the CPU).
+      # When the runtime's ldconfig left no libcuda.so.1 / libnvidia-ml.so.1
+      # link (only libcuda.so.<driver version>), the wrapper makes them in
+      # /tmp; when there is no libcuda at all, it says so (models would run on
+      # the CPU).
       workerCudaWrapped = pkgs.writeShellScriptBin "worker" ''
         dirs=()
         for dir in "''${NVIDIA_CTK_LIBCUDA_DIR:-}" /run/opengl-driver/lib /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
@@ -148,11 +149,23 @@
         done
         if [ -z "$libcuda" ]; then
           echo "worker: no libcuda.so from the NVIDIA container runtime in ''${dirs[*]:-/run/opengl-driver/lib /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib}; CUDA models will run on the CPU" >&2
-        elif [ "''${libcuda##*/}" != libcuda.so.1 ]; then
+        else
+          # libcuda.so.1 and libnvidia-ml.so.1 (NVML: GPU memory for the
+          # runtime's eviction) by their sonames, beside the found libcuda.
+          driver=''${libcuda%/*}
           link="/tmp/lmi-libcuda-$$"
-          ${pkgs.coreutils}/bin/mkdir -p "$link"
-          ${pkgs.coreutils}/bin/ln -sf "$libcuda" "$link/libcuda.so.1"
-          dirs=("$link" "''${dirs[@]}")
+          for soname in libcuda.so.1 libnvidia-ml.so.1; do
+            if [ ! -e "$driver/$soname" ]; then
+              for file in "$driver/''${soname%.1}".*[0-9]; do
+                if [ -e "$file" ]; then
+                  ${pkgs.coreutils}/bin/mkdir -p "$link"
+                  ${pkgs.coreutils}/bin/ln -sf "$file" "$link/$soname"
+                  break
+                fi
+              done
+            fi
+          done
+          if [ -d "$link" ]; then dirs=("$link" "''${dirs[@]}"); fi
         fi
         path=$(IFS=:; echo "''${dirs[*]}")
         # No empty entry: that would search the working directory.

@@ -1990,7 +1990,7 @@ fn real_model_smoke_if_env_set() {
                 .path
                 .as_ref()
                 .expect("IndexTTS smoke should return a local wav path");
-            let metadata = std::fs::metadata(&wav_path).expect("stat wav");
+            let metadata = std::fs::metadata(wav_path).expect("stat wav");
             eprintln!(
                 "IndexTTS smoke output: {} ({} bytes)",
                 wav_path.display(),

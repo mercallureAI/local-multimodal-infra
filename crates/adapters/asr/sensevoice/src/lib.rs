@@ -999,8 +999,8 @@ fn timeline_segment(
         language,
         emotion,
         events,
-        tokens: include_tokens
-            .then(|| {
+        tokens: if include_tokens {
+            {
                 tokens
                     .iter()
                     .map(|token| AsrTokenTimestamp {
@@ -1009,8 +1009,10 @@ fn timeline_segment(
                         text: token.text.clone(),
                     })
                     .collect()
-            })
-            .unwrap_or_default(),
+            }
+        } else {
+            Default::default()
+        },
     }
 }
 

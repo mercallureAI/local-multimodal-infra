@@ -215,10 +215,10 @@ impl Vocoder {
         }
         // [1, 16, chunk], codebook-major; a short last chunk repeats its last
         // frame (causal: the padding never reaches the real frames' audio).
-        let mut codes = Vec::with_capacity(GROUPS * self.chunk);
-        for group in 0..GROUPS {
-            codes.extend((0..self.chunk).map(|i| frames[i.min(n - 1)][group]));
-        }
+        let chunk = self.chunk;
+        let codes = (0..GROUPS)
+            .flat_map(|group| (0..chunk).map(move |i| frames[i.min(n - 1)][group]))
+            .collect::<Vec<_>>();
         self.binding.write("codes", &OrtTensorData::I64(codes))?;
         self.binding.write(
             "seqlens_k",
