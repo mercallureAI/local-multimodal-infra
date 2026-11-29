@@ -1,4 +1,5 @@
 /target/
+/crates/client/lmi/target/
 /.pa/
 /workdir/
 /.env

@@ -104,6 +104,25 @@
         doCheck = false;
       };
       servicesCpu = services { cudaWorker = false; };
+
+      # The command-line client (crates/client/lmi): a workspace of its own
+      # with its own lock file, so it vendors and builds only a few HTTP/JSON
+      # crates. Other flakes (the shipyard sandbox image) take it as an
+      # input with their nixpkgs following.
+      lmi = pkgs.rustPlatform.buildRustPackage {
+        pname = "lmi";
+        version = "0.1.0";
+        src = lib.fileset.toSource {
+          root = ./crates/client/lmi;
+          fileset = lib.fileset.unions [
+            ./crates/client/lmi/Cargo.toml
+            ./crates/client/lmi/Cargo.lock
+            ./crates/client/lmi/src
+          ];
+        };
+        cargoLock.lockFile = ./crates/client/lmi/Cargo.lock;
+        meta.mainProgram = "lmi";
+      };
       workerCuda = services { cudaWorker = true; };
 
       # The containers' root file systems: Dockerfile / Dockerfile.nvidia build
@@ -210,6 +229,7 @@
         worker-cuda = workerCuda;
         rootfs-cpu = rootfsCpu;
         rootfs-cuda = rootfsCuda;
+        inherit lmi;
         default = servicesCpu;
       };
 

@@ -5,6 +5,7 @@ has the model.
 
 | Interface | Address | Auth |
 | --- | --- | --- |
+| `lmi` command line | `LOCAL_INFRA_URL` (default `http://127.0.0.1:17890`) | inference token (`LOCAL_INFRA_TOKEN`), if configured |
 | Standard MCP, inference tools | `http://127.0.0.1:17892/mcp/infer` | inference token, if configured |
 | Standard MCP, admin tools | `http://127.0.0.1:17892/mcp/admin` | admin token |
 | OpenAI-compatible | `http://127.0.0.1:17890/v1` | inference token, if configured (`GET /v1/models` is open) |
@@ -15,6 +16,9 @@ has the model.
 it is not empty. Send either as `Authorization: Bearer <token>`; JSON-RPC and
 the OpenAI routes also take `x-local-infer-token`, admin routes
 `x-local-admin-token`.
+`GET /assets` (every asset) needs the admin token and `POST /assets/sign` an
+inference token, as the MCP `sign_assets` does; the signed upload and
+download URLs they return carry their own signature.
 
 ## OpenAI-compatible and HTTP endpoints
 
@@ -103,9 +107,58 @@ lasts 10 minutes; calling again gives a new one. URLs use
 Check a running controller with the official Python SDK:
 `python -m scripts.local.mcp_standard_client --admin-token <token> --full`.
 
+## Command line (lmi)
+
+`lmi` (`crates/client/lmi`) runs the generic tasks from a shell, for agents
+that have one (a sandbox) instead of MCP tools. It talks to `/rpc/infer`:
+`create_task`, a raw-byte `POST` of each file to its signed upload URL,
+`start_task` with `wait`, then it saves the files the result links (speech)
+in `--out-dir` and prints the result with their local `path` in place of the
+URL. Errors go to stderr with exit code 1 (2 for a malformed command line).
+It runs inference only: admin work stays on `/mcp/admin`.
+
+```bash
+export LOCAL_INFRA_URL=http://127.0.0.1:17890 LOCAL_INFRA_TOKEN=<inference token>
+lmi models                      # installed models; files, params and output of each task kind
+lmi models ocr.recognize        # one task kind
+lmi run object.detect -f photo.jpg                       # role omitted: the kind's first file role
+lmi run ocr.recognize -f p1.png -f p2.png -p mode=pages  # repeat -f for pages, in order
+lmi run asr.transcribe -f audio=talk.m4a -p hotwords:='["AstrBot"]'   # KEY=string, KEY:=JSON
+lmi run chat.complete --params @request.json             # all params as one JSON object
+```
+
+`lmi models` is the RPC method `list_models`, the same listing and guide as
+the inference MCP's `list_models`. Signed URLs carry the controller's
+`public_base_url`; `lmi` keeps their path and query and sends them to
+`LOCAL_INFRA_URL` (the route from the first `/assets/` on, so a path prefix
+of `public_base_url` does not matter unless it contains `/assets/`), so the
+controller may be reached under another name (a container network) without
+changing its config. It never uses `HTTP(S)_PROXY`. Files stream both ways;
+a result file that cannot be saved gets a `download_error` in place of its
+`path`, the result is still printed, and the exit code is 1. `lmi` waits as long as the task runs, with
+no overall timeout: `start_task` answers when the task is done, and stopping
+`lmi` abandons the task.
+
+**Sandboxes.** Give a sandbox an inference token of its own in
+`LOCAL_MCP_INFER_TOKENS` (one entry of the list, revocable alone; never the
+admin token) and set `LOCAL_INFRA_URL` / `LOCAL_INFRA_TOKEN` in its
+environment: anything running there can read them. With
+`docker-compose.sandbox.yml` the controller joins the sandboxes' Docker
+network (`bay-network`, or `LOCAL_SANDBOX_NETWORK`) as `lmi-controller`, so
+`LOCAL_INFRA_URL=http://lmi-controller:17890`. Every controller port is then
+reachable from the sandboxes (MCP 17892 too, still behind its tokens), and a
+recreated `bay-network` needs a controller restart to join again.
+
+Build: `nix build .#lmi` (other flakes can take this one as an input and
+use `packages.x86_64-linux.lmi`), or `cargo build --release --manifest-path
+crates/client/lmi/Cargo.toml`: a workspace of its own with its own
+`Cargo.lock`, excluded from the root one, so it vendors and builds only a few
+HTTP/JSON crates.
+
 ## JSON-RPC (legacy)
 
-`POST /rpc/infer` takes the generic task methods and the direct methods
+`POST /rpc/infer` takes the generic task methods, `list_models` (as the
+inference MCP's), and the direct methods
 `asr_transcribe`, `tts_synthesize`, `object_detect`, `ocr_recognize`,
 `text_embed`, `text_rerank` and `sign_asset_urls` (the MCP catalog no longer
 has these); `POST /rpc/admin` the admin ones. `ocr_recognize` takes one

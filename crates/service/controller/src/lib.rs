@@ -216,9 +216,26 @@ impl ControllerState {
             service: admin_service,
         })
         .layer(axum::middleware::from_fn_with_state(
-            admin_auth,
+            admin_auth.clone(),
             standard_mcp::authorize_api,
         ));
+        // Listing every asset is admin work; signing one is what the
+        // inference catalog's sign_assets does. Neither is open: any asset
+        // a listing names could be signed and downloaded.
+        let asset_admin = Router::new()
+            .route("/assets", get(list_assets))
+            .route_layer(axum::middleware::from_fn_with_state(
+                admin_auth,
+                standard_mcp::authorize_api,
+            ))
+            .with_state(self.clone());
+        let asset_sign = Router::new()
+            .route("/assets/sign", post(sign_assets))
+            .route_layer(axum::middleware::from_fn_with_state(
+                infer_auth.clone(),
+                standard_mcp::authorize_api,
+            ))
+            .with_state(self.clone());
         let infer = local_api_mcp_infer::router(InferenceApiState {
             service: infer_service,
         })
@@ -269,10 +286,10 @@ impl ControllerState {
                 "/assets/:kind/*path",
                 post(upload_asset).get(download_asset).delete(delete_asset),
             )
-            .route("/assets", get(list_assets))
-            .route("/assets/sign", post(sign_assets))
             .with_state(self)
             .merge(admin)
+            .merge(asset_admin)
+            .merge(asset_sign)
             .merge(infer)
             .merge(openai_models)
             .merge(openai_inference)
@@ -466,7 +483,7 @@ impl ControllerState {
             .json(&task)
             .send()
             .await
-            .map_err(|e| InfraError::Backend(format!("forward inference task to worker: {e}")))?;
+            .map_err(forward_error)?;
         if !response.status().is_success() {
             let text = response
                 .text()
@@ -583,7 +600,7 @@ impl ControllerState {
             .json(&task)
             .send()
             .await
-            .map_err(|e| InfraError::Backend(format!("forward inference task to worker: {e}")))?;
+            .map_err(forward_error)?;
         let worker_response_headers_ms = http_started.elapsed().as_millis() as u64;
         if !response.status().is_success() {
             let status = response.status();
@@ -641,13 +658,20 @@ impl ControllerState {
         }
         let task_id = Uuid::new_v4().to_string();
         let expires_at = Utc::now() + chrono::Duration::seconds(DEFAULT_UPLOAD_URL_TTL_SECS);
+        // Two files of one task never share a stored name: sanitizing makes
+        // names equal (non-ASCII becomes `_`, folders are dropped), and equal
+        // names would be one asset, the later upload replacing the earlier.
+        let mut used_names = HashSet::new();
         let uploads = request
             .files
             .iter()
             .enumerate()
             .map(|(idx, file)| {
                 let slot = safe_slot(file.role.as_deref().unwrap_or(&file.name), idx);
-                let file_name = safe_filename(&file.name);
+                let mut file_name = safe_filename(&file.name);
+                while !used_names.insert(file_name.clone()) {
+                    file_name = format!("{idx}-{file_name}");
+                }
                 let asset_path = format!("tasks/{task_id}/inputs/{file_name}");
                 let asset_uri = file
                     .asset_uri
@@ -2067,6 +2091,23 @@ fn task_id_from_material_input_path(path: &str) -> Option<&str> {
     Some(task_id)
 }
 
+/// A failed request to a worker as clients see it: the reason, without the
+/// worker's address (inference callers, sandboxes too, read the message).
+fn forward_error(err: reqwest::Error) -> InfraError {
+    tracing::warn!(error = %err, "forward inference task to worker failed");
+    let mut source = std::error::Error::source(&err);
+    let mut text = match err.url() {
+        Some(url) => err.to_string().replace(&format!(" ({url})"), ""),
+        None => err.to_string(),
+    };
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    InfraError::Backend(format!("forward inference task to worker: {text}"))
+}
+
 fn is_fast_hash_material_input(kind: AssetKind, path: &str, size: u64) -> bool {
     kind == AssetKind::Material
         && size <= MATERIAL_FAST_HASH_MAX_BYTES
@@ -2866,6 +2907,9 @@ impl InferenceApi for ControllerState {
 
     async fn sign_assets(&self, request: AssetSignRequest) -> Result<AssetSignResponse> {
         self.sign_assets_batch(request)
+    }
+    async fn list_models(&self) -> Result<Value> {
+        self.installed_models().await
     }
 }
 

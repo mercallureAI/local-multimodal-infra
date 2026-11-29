@@ -1,0 +1,18 @@
+# Optional overlay: the controller also joins the network of the sandbox
+# containers (shipyard's Bay: bay-network), where the `lmi` CLI reaches it as
+# http://lmi-controller:17890 with an inference token
+# (LOCAL_INFRA_URL / LOCAL_INFRA_TOKEN in the sandbox environment).
+#   docker compose -f docker-compose-nvidia.yml -f docker-compose.sandbox.yml up -d
+# The network must exist (Bay creates it); LOCAL_SANDBOX_NETWORK names another.
+services:
+  controller:
+    networks:
+      default: {}
+      sandbox:
+        aliases:
+          - lmi-controller
+
+networks:
+  sandbox:
+    external: true
+    name: ${LOCAL_SANDBOX_NETWORK:-bay-network}

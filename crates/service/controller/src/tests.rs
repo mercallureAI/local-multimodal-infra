@@ -548,6 +548,43 @@ fn public_asset_signing_rejects_reserved_upload_paths_but_task_internal_signing_
 }
 
 #[tokio::test]
+async fn files_whose_names_sanitize_alike_get_their_own_assets() {
+    let controller = test_controller_with_temp_data_dir();
+    let page = |name: &str| local_core::TaskFileRequirement {
+        name: name.to_string(),
+        mime: Some("image/png".to_string()),
+        role: Some("image".to_string()),
+        asset_uri: None,
+        required: true,
+    };
+    let created = controller
+        .create_generic_task(CreateTaskRequest {
+            task_kind: TaskKind::OcrRecognize,
+            model: None,
+            model_id: None,
+            // Non-ASCII becomes `_`; "2-___.png" is what the third would be renamed to.
+            files: vec![page("第一页.png"), page("2-___.png"), page("第二页.png")],
+            params: BTreeMap::new(),
+            wait_timeout_sec: None,
+        })
+        .await
+        .expect("create task");
+    let names = created
+        .uploads
+        .iter()
+        .map(|upload| upload.file_name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["___.png", "2-___.png", "2-2-___.png"]);
+    let uris = created
+        .uploads
+        .iter()
+        .filter_map(|upload| upload.asset_uri.as_deref())
+        .collect::<HashSet<_>>();
+    assert_eq!(uris.len(), 3);
+    cleanup_test_controller(&controller);
+}
+
+#[tokio::test]
 async fn create_task_existing_required_asset_uri_is_ready_and_new_material_ttl_is_default() {
     let controller = test_controller_with_temp_data_dir();
     let created = controller

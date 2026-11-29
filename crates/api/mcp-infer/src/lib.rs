@@ -40,6 +40,13 @@ pub trait InferenceApi: Send + Sync + 'static {
             "asset URL signing is not implemented by this inference service".to_string(),
         ))
     }
+    /// The installed models with their task kinds, and what each of those
+    /// kinds takes and returns (the inference MCP's `list_models`).
+    async fn list_models(&self) -> Result<Value> {
+        Err(InfraError::Unsupported(
+            "list_models is not implemented by this inference service".to_string(),
+        ))
+    }
     async fn run_task(&self, request: CreateTaskRequest) -> Result<GenericTaskResult> {
         let timeout_sec = request.wait_timeout_sec;
         let status = self.create_task(request).await?;
@@ -140,6 +147,7 @@ async fn handle_json_rpc(
                 state.service.run_task(request).await,
             ))
         }
+        "list_models" => Some(json_result(id.clone(), state.service.list_models().await)),
         "sign_assets" | "sign_asset_urls" => {
             let request = match serde_json::from_value::<AssetSignRequest>(req.params.clone()) {
                 Ok(request) => request,

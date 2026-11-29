@@ -116,6 +116,7 @@ Port exposure, building from source and checking a deployment:
 
 | Interface | Address | Auth |
 | --- | --- | --- |
+| `lmi` command line (agents with a shell, sandboxes) | `LOCAL_INFRA_URL`, default `http://127.0.0.1:17890` | inference token (`LOCAL_INFRA_TOKEN`), if configured |
 | MCP, inference (recommended for agents) | `http://127.0.0.1:17892/mcp/infer` | inference token, if configured |
 | MCP, admin | `http://127.0.0.1:17892/mcp/admin` | admin token |
 | OpenAI-compatible API | `http://127.0.0.1:17890/v1` | inference token, if configured (not for `GET /v1/models`) |
@@ -165,6 +166,23 @@ continuously; the server sends back 24 kHz audio and JSON events. Two modes:
   heard before it reaches the client.
 
 Every event and option: [realtime voice protocol](docs/realtime-voice.md).
+
+### Command line (`lmi`)
+
+`crates/client/lmi`: one command per task (creates it, uploads the files,
+waits, saves what it made), the result as JSON on stdout. The address and
+token come from `LOCAL_INFRA_URL` and `LOCAL_INFRA_TOKEN`; it only runs
+inference, admin stays on the admin MCP catalog.
+
+```bash
+lmi models                                    # installed models; each task kind's files, params, output
+lmi run asr.transcribe -f meeting.m4a
+lmi run tts.synthesize -p text=hello -f reference_audio=voice.wav -o out/
+```
+
+Build: `nix build .#lmi`, or `cargo build --release --manifest-path
+crates/client/lmi/Cargo.toml` (a small workspace of its own, HTTP/JSON only).
+More: [API](docs/api.md#command-line-lmi).
 
 ### MCP
 

@@ -8,6 +8,8 @@ members = [
     "crates/text/*",
     "crates/adapters/*/*",
 ]
+# Its own workspace and lock file: the sandbox CLI builds alone, with few crates.
+exclude = ["crates/client/lmi"]
 
 [workspace.package]
 edition = "2021"

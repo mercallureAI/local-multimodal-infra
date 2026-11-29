@@ -30,6 +30,45 @@ enum WithUrlResult {
 }
 
 impl ControllerState {
+    /// The models a task can use now (enabled, downloaded) with their task
+    /// kinds, and what each of those kinds takes and returns.
+    pub(super) async fn installed_models(&self) -> Result<Value> {
+        let mut models = Vec::new();
+        let mut task_kinds = Map::new();
+        for info in AdminApi::list_models(self).await? {
+            // Downloaded: every artifact recorded, or present with its
+            // pinned size (the store's status, which does not hash).
+            if !info.spec.enabled || !info.downloaded {
+                continue;
+            }
+            let kinds = info
+                .spec
+                .task_kinds
+                .iter()
+                .copied()
+                // Served over the /v1/realtime WebSocket, not as a task.
+                .filter(|kind| *kind != local_core::TaskKind::VoiceRealtime)
+                .collect::<Vec<_>>();
+            if kinds.is_empty() {
+                continue;
+            }
+            for kind in &kinds {
+                if let Value::String(name) = json!(kind) {
+                    task_kinds
+                        .entry(name)
+                        .or_insert_with(|| task_kind_guide(*kind));
+                }
+            }
+            models.push(json!({
+                "id": info.spec.id,
+                "name": info.spec.name,
+                "task_kinds": kinds,
+                "auto_select": info.spec.auto_selectable(),
+            }));
+        }
+        Ok(json!({ "models": models, "task_kinds": task_kinds }))
+    }
+
     pub fn standard_mcp_app(self) -> Router {
         let admin = standard_mcp_router(
             "/mcp/admin",
@@ -242,7 +281,7 @@ impl StandardMcpServer {
                     InferenceApi::sign_assets(&self.state, request).await?
                 ))
             }
-            "list_models" if self.access == McpAccess::Infer => self.installed_models().await,
+            "list_models" if self.access == McpAccess::Infer => self.state.installed_models().await,
             "list_models" => Ok(json!(AdminApi::list_models(&self.state).await?)),
             "get_model" => Ok(json!(
                 AdminApi::get_model(&self.state, required_id_value(&arguments)).await?
@@ -322,45 +361,6 @@ impl StandardMcpServer {
             }
             _ => {}
         }
-    }
-
-    /// The models a task can use now (enabled, downloaded) with their task
-    /// kinds, and what each of those kinds takes and returns.
-    async fn installed_models(&self) -> Result<Value> {
-        let mut models = Vec::new();
-        let mut task_kinds = Map::new();
-        for info in AdminApi::list_models(&self.state).await? {
-            // Downloaded: every artifact recorded, or present with its
-            // pinned size (the store's status, which does not hash).
-            if !info.spec.enabled || !info.downloaded {
-                continue;
-            }
-            let kinds = info
-                .spec
-                .task_kinds
-                .iter()
-                .copied()
-                // Served over the /v1/realtime WebSocket, not as a task.
-                .filter(|kind| *kind != local_core::TaskKind::VoiceRealtime)
-                .collect::<Vec<_>>();
-            if kinds.is_empty() {
-                continue;
-            }
-            for kind in &kinds {
-                if let Value::String(name) = json!(kind) {
-                    task_kinds
-                        .entry(name)
-                        .or_insert_with(|| task_kind_guide(*kind));
-                }
-            }
-            models.push(json!({
-                "id": info.spec.id,
-                "name": info.spec.name,
-                "task_kinds": kinds,
-                "auto_select": info.spec.auto_selectable(),
-            }));
-        }
-        Ok(json!({ "models": models, "task_kinds": task_kinds }))
     }
 
     fn present_inference_result(&self, value: Value, policy: WithUrlResult) -> Result<Value> {
@@ -864,7 +864,7 @@ fn task_kind_guide(kind: local_core::TaskKind) -> Value {
             "files": [{ "role": "image", "required": true, "repeatable": true, "what": "page images (PNG, JPEG or BMP), one file per page, in page order" }],
             "params": {
                 "mode": "string, default \"document\": all files are one document parsed together (cross-page context); \"pages\": each file is its own document, all decoded in parallel",
-                "documents": "array of page lists (upload indices from 0, slot or file names), e.g. [[0,1,2],[3]]: several documents in one task; overrides mode",
+                "documents": "array of page lists (upload indices from 0, slot or stored file names), e.g. [[0,1,2],[3]]: several documents in one task; overrides mode. Use indices when file names repeat or have characters other than letters, digits, '.', '-' and '_': those are stored under other names (uploads[].file_name)",
                 "vision_mode": "string, default \"auto\": \"base\" reads each page whole at 1024x1024 (fast); \"gundam\" also reads it as 640x640 tiles (dense or small print); \"auto\" uses gundam for single-page documents and base for longer ones, and reads a document again in gundam when base mode loops",
             },
             "output": "ocr_text: text (all documents, blank line between), documents[{text, pages[], generated_tokens, finish_reason (stop, length, repetition: a decoding loop was cut out), vision_mode, retried}]; each page starts with <PAGE>, each block <BLOCK>category[x1, y1, x2, y2]<FORK>text (coordinates 0-999)",
@@ -1588,6 +1588,32 @@ mod tests {
                 .status(),
             reqwest::StatusCode::UNAUTHORIZED
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_list_models_is_the_inference_mcp_listing_behind_the_token() {
+        let (base_url, server) = serve(test_state(None, &["infer-token"]).app()).await;
+        let client = reqwest::Client::new();
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "list_models" });
+        let refused = client
+            .post(format!("{base_url}/rpc/infer"))
+            .json(&request)
+            .send()
+            .await
+            .expect("rpc without token");
+        assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let reply: Value = client
+            .post(format!("{base_url}/rpc/infer"))
+            .header("x-local-infer-token", "infer-token")
+            .json(&request)
+            .send()
+            .await
+            .expect("rpc with token")
+            .json()
+            .await
+            .expect("rpc json");
+        assert_eq!(reply["result"], json!({ "models": [], "task_kinds": {} }));
         server.abort();
     }
 

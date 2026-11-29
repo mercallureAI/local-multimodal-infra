@@ -102,6 +102,7 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 
 | 方式 | 地址 | 鉴权 |
 | --- | --- | --- |
+| 命令行 `lmi`（有 shell 的 Agent、沙箱） | `LOCAL_INFRA_URL`，默认 `http://127.0.0.1:17890` | 推理 token（`LOCAL_INFRA_TOKEN`，若已配置） |
 | MCP 推理（推荐给 Agent） | `http://127.0.0.1:17892/mcp/infer` | 推理 token（若已配置） |
 | MCP 管理 | `http://127.0.0.1:17892/mcp/admin` | 管理 token |
 | OpenAI 兼容 API | `http://127.0.0.1:17890/v1` | 推理 token（若已配置；`GET /v1/models` 不需要） |
@@ -134,6 +135,18 @@ curl --fail-with-body http://127.0.0.1:17890/rpc/admin \
 - **音频模式**（`"mode": "audio"`）：服务端只负责听和说，对话由客户端自己的模型完成（Codex 的本地语音用的就是此模式）。客户端收到带 `id` / `replaces` / `respond` 的 `input.transcript` 和 `state`，用 `response.delta` / `response.end` / `response.cancel` 流式驱动服务端说话，每个回复结束时收到 `response.done`（`spoken` 为实际播出的部分）；可开启 `moderation`，转写交给客户端前先审核。
 
 完整事件与配置见 [实时语音协议](docs/realtime-voice.md)。
+
+### 命令行 `lmi`
+
+`crates/client/lmi`：一条命令跑一个任务（建任务、上传文件、等待结果、下载产物），结果以 JSON 输出到 stdout。地址和 token 从环境变量 `LOCAL_INFRA_URL`、`LOCAL_INFRA_TOKEN` 读取；它只做推理，管理功能仍走 MCP 管理目录。
+
+```bash
+lmi models                                    # 已安装模型与每种任务的文件、参数、输出
+lmi run asr.transcribe -f meeting.m4a
+lmi run tts.synthesize -p text=你好 -f reference_audio=voice.wav -o out/
+```
+
+构建：`nix build .#lmi`，或 `cargo build --release --manifest-path crates/client/lmi/Cargo.toml`（独立的小 workspace，只有 HTTP/JSON 依赖）。详见 [API 文档](docs/api.md#command-line-lmi)。
 
 ### MCP
 

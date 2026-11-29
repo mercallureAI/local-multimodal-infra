@@ -621,6 +621,23 @@ def check_auth_policy(timeout: float) -> dict:
         if status != 401:
             preview = body[:200].decode("utf-8", errors="replace")
             raise SmokeError(f"POST {url} without credentials must return 401; got HTTP {status}: {preview}")
+    # Asset listing (admin) and signing (inference): a listing names every
+    # asset, a signature downloads it.
+    for method, path, body_data in (
+        ("GET", "/assets", None),
+        ("POST", "/assets/sign", json.dumps({"items": []}).encode("utf-8")),
+    ):
+        status, body, _headers = raw_bytes_request(
+            method,
+            f"{CONTROLLER_URL}{path}",
+            body_data,
+            {"Accept": "application/json", "Content-Type": "application/json"},
+            timeout,
+        )
+        checks.append({"method": method, "url": f"{CONTROLLER_URL}{path}", "expected_status": 401, "status": status, "ok": status == 401})
+        if status != 401:
+            preview = body[:200].decode("utf-8", errors="replace")
+            raise SmokeError(f"{method} {path} without credentials must return 401; got HTTP {status}: {preview}")
     for path in (
         "/v1/audio/transcriptions",
         "/v1/audio/speech",
@@ -766,7 +783,9 @@ def run_assets(data_dir: Path, timestamp: str, timeout: float) -> None:
             },
         ]
     }
-    http_sign_payload = checked_json_request("POST", f"{CONTROLLER_URL}/assets/sign", sign_request, timeout)
+    http_sign_payload = checked_json_request(
+        "POST", f"{CONTROLLER_URL}/assets/sign", sign_request, timeout, {"Authorization": f"Bearer {INFER_TOKEN}"}
+    )
     sign_status, rpc_sign_payload = rpc_infer(
         "sign_asset_urls",
         {"items": sign_request["requests"]},
@@ -774,6 +793,12 @@ def run_assets(data_dir: Path, timestamp: str, timeout: float) -> None:
         timeout,
     )
     assert_rpc_success(sign_status, rpc_sign_payload, "legacy RPC sign_asset_urls")
+    # The listing the lmi CLI shows (`lmi models`): the inference MCP's list_models.
+    models_status, models_payload = rpc_infer("list_models", {}, f"smoke-assets-rpc-models-{timestamp}", timeout)
+    assert_rpc_success(models_status, models_payload, "legacy RPC list_models")
+    listing = models_payload.get("result") or {}
+    if not isinstance(listing.get("models"), list) or not isinstance(listing.get("task_kinds"), dict):
+        raise SmokeError(f"legacy RPC list_models must return models[] and task_kinds{{}}: {listing}")
     signed = http_sign_payload.get("items") or []
     rpc_signed = (rpc_sign_payload.get("result") or {}).get("items") or []
     if (
@@ -793,7 +818,13 @@ def run_assets(data_dir: Path, timestamp: str, timeout: float) -> None:
     uri = payload.get("uri")
     if uri != f"assets://material/{path}":
         raise SmokeError(f"unexpected asset uri after upload: {payload}")
-    list_payload = checked_json_request("GET", f"{CONTROLLER_URL}/assets?kind=material&contains={timestamp}", None, timeout)
+    list_payload = checked_json_request(
+        "GET",
+        f"{CONTROLLER_URL}/assets?kind=material&contains={timestamp}",
+        None,
+        timeout,
+        {"x-local-admin-token": ADMIN_TOKEN},
+    )
     assets = list_payload.get("assets") or []
     if not any(asset.get("uri") == uri for asset in assets):
         raise SmokeError(f"uploaded asset not found in list/search: {list_payload}")
