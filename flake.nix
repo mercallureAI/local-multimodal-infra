@@ -18,8 +18,13 @@
       # CUDA 13.0 + cuDNN 9: the runtime libraries of the ONNX Runtime 1.31
       # CUDA 13 build (built with CUDA 13.0).
       cuda = pkgs.cudaPackages_13_0;
-      cudaLibs = map lib.getLib [
-        cuda.cuda_cudart
+      # cudart's libraries alone: its package also carries build inputs
+      # (cccl, crt, patchelf hooks) that would land in the images.
+      cudartLib = pkgs.runCommand "cuda-cudart-lib-${cuda.cuda_cudart.version}" { } ''
+        mkdir -p $out/lib
+        cp -a ${lib.getLib cuda.cuda_cudart}/lib/libcudart.so* $out/lib/
+      '';
+      cudaLibs = [ cudartLib ] ++ map lib.getLib [
         cuda.libcublas
         cuda.libcufft
         cuda.libcurand
@@ -106,13 +111,19 @@
       # empty image, laid out as docker-compose*.yml expect: binaries in
       # /usr/local/bin, ONNX Runtime in /usr/local/lib (ORT_DYLIB_PATH), specs
       # in /app/configs, models mounted at /app/workdir.
+      # (HTTPS clients use rustls with built-in roots: no CA bundle needed.)
       rootfs = { bins, ort }: pkgs.runCommand "lmi-rootfs" { } ''
-        mkdir -p $out/app/workdir/models $out/usr/local/bin $out/usr/local/lib $out/etc/ssl/certs
+        mkdir -p $out/app/workdir/models $out/usr/local/bin $out/usr/local/lib $out/etc
         cp -r ${./configs} $out/app/configs
         for bin in ${bins}/bin/*; do ln -s $bin $out/usr/local/bin/; done
         # All of them: ONNX Runtime looks for its providers beside itself.
         for lib in ${ort}/lib/*; do ln -s $lib $out/usr/local/lib/; done
-        ln -s ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $out/etc/ssl/certs/ca-bundle.crt
+        # What glibc looks up: users, and /etc/hosts before DNS.
+        echo 'root:x:0:0:root:/root:/noshell' > $out/etc/passwd
+        echo 'nobody:x:65534:65534:nobody:/:/noshell' >> $out/etc/passwd
+        echo 'root:x:0:' > $out/etc/group
+        echo 'nogroup:x:65534:' >> $out/etc/group
+        echo 'hosts: files dns' > $out/etc/nsswitch.conf
       '';
       rootfsCpu = rootfs { bins = servicesCpu; ort = ortCpu; };
       # The NVIDIA container runtime mounts the driver's libraries
@@ -120,8 +131,30 @@
       # CDI on a NixOS host, into $NVIDIA_CTK_LIBCUDA_DIR, and writes an
       # ld.so.cache that Nix's loader does not read: the worker starts
       # through a wrapper that puts them on LD_LIBRARY_PATH.
+      # When the runtime's ldconfig left no libcuda.so.1 link (only
+      # libcuda.so.<driver version>), the wrapper makes one in /tmp; when there
+      # is no libcuda at all, it says so (models would run on the CPU).
       workerCudaWrapped = pkgs.writeShellScriptBin "worker" ''
-        export LD_LIBRARY_PATH="''${NVIDIA_CTK_LIBCUDA_DIR:+$NVIDIA_CTK_LIBCUDA_DIR:}/usr/lib/x86_64-linux-gnu:/usr/lib64''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        dirs=()
+        for dir in "''${NVIDIA_CTK_LIBCUDA_DIR:-}" /usr/lib/x86_64-linux-gnu /usr/lib64; do
+          if [ -n "$dir" ] && [ -d "$dir" ]; then dirs+=("$dir"); fi
+        done
+        libcuda=
+        for dir in "''${dirs[@]}"; do
+          for file in "$dir"/libcuda.so.1 "$dir"/libcuda.so.*[0-9]; do
+            if [ -e "$file" ]; then libcuda=$file; break 2; fi
+          done
+        done
+        if [ -z "$libcuda" ]; then
+          echo "worker: no libcuda.so from the NVIDIA container runtime in ''${dirs[*]:-/usr/lib/x86_64-linux-gnu /usr/lib64}; CUDA models will run on the CPU" >&2
+        elif [ "''${libcuda##*/}" != libcuda.so.1 ]; then
+          link="/tmp/lmi-libcuda-$$"
+          ${pkgs.coreutils}/bin/mkdir -p "$link"
+          ${pkgs.coreutils}/bin/ln -sf "$libcuda" "$link/libcuda.so.1"
+          dirs=("$link" "''${dirs[@]}")
+        fi
+        path=$(IFS=:; echo "''${dirs[*]}")
+        export LD_LIBRARY_PATH="$path''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         exec ${workerCuda}/bin/worker "$@"
       '';
       rootfsCuda = rootfs { bins = workerCudaWrapped; ort = ortCuda; };
@@ -142,7 +175,7 @@
       # The pinned ONNX Runtime from the store (ORT_DYLIB_PATH; test binaries
       # run from target/*/deps, so they need it too).
       ortHook = ''
-        export LMI_ROOT="$PWD"
+        export LMI_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
         export LMI_ORT_CACHE="''${LMI_ORT_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/local-multimodal-infra/ort-cache}"
         export ORT_DYLIB_PATH="${ortCuda}/lib/libonnxruntime.so"
       '';
@@ -151,7 +184,12 @@
       packages.${system} = {
         onnxruntime-cpu = ortCpu;
         onnxruntime-cuda = ortCuda;
-        # The vendored crates (from Cargo.lock alone): a Docker layer of its own.
+        # Docker layers of their own: the build tools (flake.nix alone) and
+        # the vendored crates (Cargo.lock alone).
+        build-tools = pkgs.symlinkJoin {
+          name = "lmi-build-tools";
+          paths = with pkgs; [ rustc cargo pkg-config zstd.dev oniguruma sqlite.dev stdenv.cc ];
+        };
         cargo-deps = servicesCpu.cargoDeps;
         services = servicesCpu;
         worker-cuda = workerCuda;

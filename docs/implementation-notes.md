@@ -43,7 +43,7 @@ reuses the Docker layers holding nixpkgs, ONNX Runtime, CUDA and the vendored
 crates and only compiles the workspace again. `NIX_SUBSTITUTERS` adds binary
 caches; cache.nixos-cuda.org is always on (CUDA and cuDNN are unfree, so
 cache.nixos.org has no builds of them). Only the worker of `docker-compose-nvidia.yml` asks for
-the GPU (Compose `gpus`, Docker Compose 2.30.0 or newer); it is constrained to
+the GPU (`deploy.resources.reservations.devices`, NVIDIA driver); it is constrained to
 Linux x86_64, the target of the official CUDA build.
 
 Layout, as the Compose files expect: binaries in `/usr/local/bin`, ONNX
@@ -69,7 +69,9 @@ The driver's `libcuda.so.1` comes from the host: the NVIDIA container runtime
 mounts it into `/usr/lib/x86_64-linux-gnu` or `/usr/lib64` (or, with CDI on a
 NixOS host, into `$NVIDIA_CTK_LIBCUDA_DIR`) and writes an `ld.so.cache`, which
 Nix's loader does not read; so the image's `/usr/local/bin/worker` is a small
-wrapper that puts those directories on `LD_LIBRARY_PATH`. Without it the CUDA
+wrapper that puts those directories on `LD_LIBRARY_PATH`, links
+`libcuda.so.1` in `/tmp` when the runtime left only `libcuda.so.<version>`,
+and prints a warning when it finds no libcuda at all. Without it the CUDA
 probe fails and every model silently runs on the CPU. Verified 2026-11-29 on an
 RTX 4090 (NixOS host, CDI `--device nvidia.com/gpu=all`): the whole smoke suite
 (`--tests all`) against the two images, every model on the CUDA provider (with

@@ -64,7 +64,9 @@ impl TokenClasses {
 }
 
 /// The index in `generated` to cut from when its end is a loop (the first
-/// copy is kept: the cut is at the first token that repeats), else `None`.
+/// copy is kept: the cut is at the start of the first repeated n-gram), else
+/// `None`. The caller passes one page's tokens: a page that repeats the one
+/// before it is not a loop.
 pub fn find_loop(generated: &[u32], classes: &TokenClasses) -> Option<usize> {
     // Positions (in `generated`) of the most recent content tokens.
     let mut positions = Vec::with_capacity(WINDOW.min(generated.len()));
@@ -102,8 +104,10 @@ pub fn find_loop(generated: &[u32], classes: &TokenClasses) -> Option<usize> {
         }
     }
     let start = start?;
+    // covered[j] marks where a repeated n-gram ends: the copy starts NGRAM - 1
+    // content tokens earlier.
     let first = (start..n).find(|&i| covered[i])?;
-    Some(positions[first])
+    Some(positions[first + 1 - NGRAM])
 }
 
 #[cfg(test)]

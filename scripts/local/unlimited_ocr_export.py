@@ -1049,6 +1049,9 @@ def save_with_shared_weights(models: dict[str, Any], out: Path, data_name: str, 
                 owner = by_digest.get(digest)
                 if owner is not None and owner not in used:
                     name = owner
+                elif digest_of.get(init.name) == digest and init.name not in used:
+                    # The same tensor under its own name, also written before.
+                    name = init.name
                 elif init.name in digest_of or init.name in used:
                     if not init.name.startswith("onnx::"):
                         raise RuntimeError(f"initializer `{init.name}` differs between graphs")
@@ -1144,6 +1147,18 @@ def cmd_export(args: argparse.Namespace) -> int:
     source = Path(args.source).resolve()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if "llm" in args.graphs:
+        # Fail before hours of tracing: nvcc and the ONNX Runtime headers of
+        # the custom op library.
+        from .uocr_ops_build import preflight
+
+        preflight()
+    # The manifest goes first and comes back last: a package whose export
+    # failed half way has none, and the runtime refuses it, rather than
+    # loading new weights with old offsets.
+    previous = out / "manifest.json"
+    old = json.loads(previous.read_text(encoding="utf-8")) if previous.is_file() else None
+    previous.unlink(missing_ok=True)
     started = time.time()
     model, _ = load_upstream(source)
     config = model.config
@@ -1281,9 +1296,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
         build_custom_ops(out / CUSTOM_OPS)
 
-    previous = out / "manifest.json"
-    if previous.is_file():
-        old = json.loads(previous.read_text(encoding="utf-8"))
+    if old is not None:
         if old.get("schema") == MANIFEST_SCHEMA and vision_shared is None:
             vision_shared = old.get("vision_shared_initializers", {}).get("tensors")
         if old.get("schema") == MANIFEST_SCHEMA:
@@ -1293,6 +1306,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                 args.vision_precision = old.get("precision", {}).get("vision", args.vision_precision)
             if "llm" not in args.graphs:
                 args.expert_precision = old.get("precision", {}).get("routed_experts")
+                args.lm_head_precision = old.get("precision", {}).get("lm_head", "fp16")
             for key in ("rope_inv_freq", "rope_tok_pairs", "rope_page_mod"):
                 args.rope.setdefault(key, old["runtime"].get(key))
             if "llm" not in args.graphs and old.get("embeddings"):
@@ -1310,7 +1324,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: float) -> None:
     torch, _, _ = _lazy_imports()
     transformers = importlib.import_module("transformers")
-    files = sorted(p.name for p in out.iterdir() if p.is_file() and p.name != "manifest.json")
+    files = sorted(p.name for p in out.iterdir() if p.is_file() and not p.name.startswith("manifest.json"))
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "adapter": ADAPTER,
@@ -1386,7 +1400,9 @@ def write_manifest(out: Path, config, args, head_dim: int, shared, seconds: floa
             "export_seconds": round(seconds, 1),
         },
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    partial = out / "manifest.json.partial"
+    partial.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    partial.replace(out / "manifest.json")
 
 
 def sha256(path: Path) -> str:
@@ -1407,7 +1423,8 @@ def preprocess(image_path: Path):
     import numpy as np
     from PIL import Image, ImageOps
 
-    image = Image.open(image_path).convert("RGB")
+    # Phone photos: rotate by their EXIF orientation, as the Rust runtime does.
+    image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
     padded = ImageOps.pad(image, (IMAGE_SIZE, IMAGE_SIZE), color=(127, 127, 127))
     array = np.asarray(padded, dtype=np.float32) / 255.0
     array = (array - 0.5) / 0.5
@@ -1436,9 +1453,9 @@ def tile_grid(width: int, height: int) -> tuple[int, int] | None:
 def preprocess_tiles(image_path: Path):
     """Gundam tiles of a page: ``(tiles [N,3,640,640], (w, h))`` or ``(None, None)``."""
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageOps
 
-    image = Image.open(image_path).convert("RGB")
+    image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
     grid = tile_grid(*image.size)
     if grid is None:
         return None, None
@@ -1646,14 +1663,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     package = Path(args.package).resolve()
     tokenizer = transformers.AutoTokenizer.from_pretrained(str(package))
-    pkg = OnnxPackage(package, args.provider)
+    pkg = OnnxPackage(package, "cuda")
     docs = []
     for doc in args.doc:
         paths = [Path(p) for p in doc.split(",")]
-        pixels = np.concatenate([preprocess(p) for p in paths], axis=0)
-        features = pkg.image_features(pixels)
-        ids, mask = prompt_ids(tokenizer, len(paths))
-        docs.append((ids, mask, features, len(paths)))
+        pages = [pkg.page_features(p, args.gundam) for p in paths]
+        ids, mask = prompt_ids(tokenizer, [count for _, count in pages])
+        docs.append((ids, mask, np.concatenate([f for f, _ in pages]), len(paths)))
     t0 = time.time()
     outs = pkg.generate(docs, max_batch=args.max_batch)
     dt = time.time() - t0
@@ -1678,7 +1694,7 @@ def cmd_reference(args: argparse.Namespace) -> int:
         pages = [str(Path(p).resolve()) for p in doc.split(",")]
         name = f"doc{index}"
         started = time.time()
-        res = model.infer(tokenizer, image_file=pages, crop_mode=False, eval_mode=True,
+        res = model.infer(tokenizer, image_file=pages, crop_mode=args.crop_mode, eval_mode=True,
                           no_repeat_ngram_size=NO_REPEAT_NGRAM_SIZE,
                           ngram_window=NGRAM_WINDOW_DOCUMENT if len(pages) > 1 else NGRAM_WINDOW_PAGE,
                           max_new_tokens=MAX_PAGE_TOKENS * len(pages), return_dict=True)
@@ -1686,30 +1702,34 @@ def cmd_reference(args: argparse.Namespace) -> int:
         print(f"{name}: {len(res['token_ids'])} tokens in {time.time() - started:.1f}s, "
               f"finish={res['finish_reason']}", flush=True)
         results[name] = {"token_ids": res["token_ids"], "prompt_token_ids": res["prompt_token_ids"],
-                         "text": res["text"], "case": {"pages": pages}}
+                         "text": res["text"], "case": {"pages": pages, "crop_mode": args.crop_mode}}
     Path(args.out).write_text(json.dumps(results, ensure_ascii=False))
     return 0
 
 
 def cmd_parity(args: argparse.Namespace) -> int:
     """Compares the package's tokens with saved upstream ``infer`` tokens
-    (``--reference`` JSON: name -> {"token_ids", "case": {"pages": [...]}})."""
+    (``--reference`` JSON: name -> {"token_ids", "case": {"pages": [...]}}),
+    in gundam mode for a reference made in crop mode. This Python runtime has
+    no loop guard (the Rust one cuts loops), so pick pages that do not loop."""
     import numpy as np
     import transformers
 
     package = Path(args.package).resolve()
     tokenizer = transformers.AutoTokenizer.from_pretrained(str(package))
     reference = json.loads(Path(args.reference).read_text())
-    pkg = OnnxPackage(package, args.provider)
+    pkg = OnnxPackage(package, "cuda")
     names = args.cases or list(reference)
     docs = []
     for name in names:
-        paths = [Path(p) for p in reference[name]["case"]["pages"]]
-        pixels = np.concatenate([preprocess(p) for p in paths], axis=0)
-        ids, mask = prompt_ids(tokenizer, len(paths))
+        case = reference[name]["case"]
+        paths = [Path(p) for p in case["pages"]]
+        # Gundam when upstream ran in crop mode.
+        pages = [pkg.page_features(p, bool(case.get("crop_mode"))) for p in paths]
+        ids, mask = prompt_ids(tokenizer, [count for _, count in pages])
         if ids != reference[name]["prompt_token_ids"]:
             raise RuntimeError(f"{name}: prompt differs from upstream's")
-        docs.append((ids, mask, pkg.image_features(pixels), len(paths)))
+        docs.append((ids, mask, np.concatenate([f for f, _ in pages]), len(paths)))
     t0 = time.time()
     outs = pkg.generate(docs, max_batch=args.max_batch)
     print(f"generated in {time.time() - t0:.1f}s", flush=True)
@@ -1763,7 +1783,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--package", required=True)
     run.add_argument("--doc", action="append", required=True, help="comma-separated page images of one document")
     run.add_argument("--max-batch", type=int, default=8)
-    run.add_argument("--provider", choices=("cuda", "cpu"), default="cuda")
+    run.add_argument("--gundam", action="store_true", help="read pages with gundam tiles (upstream crop mode)")
     run.add_argument("--json", help="write the generated ids here")
     run.set_defaults(func=cmd_run)
 
@@ -1771,6 +1791,7 @@ def main(argv: list[str] | None = None) -> int:
     reference.add_argument("--source", required=True, help="upstream baidu/Unlimited-OCR-2 checkpoint directory")
     reference.add_argument("--doc", action="append", required=True, help="comma-separated page images of one document")
     reference.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
+    reference.add_argument("--crop-mode", action="store_true", help="upstream crop mode (gundam tiles)")
     reference.add_argument("--out", required=True, help="JSON to write")
     reference.set_defaults(func=cmd_reference)
 
@@ -1780,7 +1801,6 @@ def main(argv: list[str] | None = None) -> int:
     parity.add_argument("--cases", nargs="*")
     parity.add_argument("--max-batch", type=int, default=1)
     parity.add_argument("--json", help="write the generated ids here")
-    parity.add_argument("--provider", choices=("cuda", "cpu"), default="cuda")
     parity.set_defaults(func=cmd_parity)
 
     args = parser.parse_args(argv)

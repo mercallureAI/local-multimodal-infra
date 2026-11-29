@@ -71,10 +71,22 @@ def ort_headers(cache: Path, dest: Path) -> Path:
     return include
 
 
-def build(out: Path, cache: Path | None = None) -> Path:
+def find_nvcc() -> str:
     nvcc = os.environ.get("NVCC") or shutil.which("nvcc")
     if not nvcc:
         raise SystemExit("[uocr_ops] nvcc not found: run in `nix develop` or set NVCC")
+    return nvcc
+
+
+def preflight(cache: Path | None = None) -> None:
+    """Checks what `build` needs (nvcc, the ONNX Runtime headers) up front."""
+    find_nvcc()
+    with tempfile.TemporaryDirectory() as scratch:
+        ort_headers(cache or default_cache(), Path(scratch))
+
+
+def build(out: Path, cache: Path | None = None) -> Path:
+    nvcc = find_nvcc()
     source = repo_root() / SOURCE
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)

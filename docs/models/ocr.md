@@ -138,7 +138,8 @@ box error).
 
 ### Quality, speed, memory
 
-On an RTX 4090 (ORT 1.31 CUDA 13), against upstream's bf16 `infer` on 15
+On an RTX 4090 (ORT 1.31; measured with the CUDA 12 build, the CUDA 13 one
+decodes within 2% of it), against upstream's bf16 `infer` on 15
 public pages (text without boxes; pages upstream itself reads differently in
 FP32 and BF16 left out):
 

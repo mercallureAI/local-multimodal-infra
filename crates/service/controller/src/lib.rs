@@ -632,6 +632,13 @@ impl ControllerState {
     }
 
     async fn create_generic_task(&self, request: CreateTaskRequest) -> Result<TaskStatus> {
+        if request.task_kind == local_core::TaskKind::OcrRecognize {
+            // Fail now rather than after the uploads.
+            local_core::OcrMode::parse(request.params.get("mode"))
+                .map_err(InfraError::BadRequest)?;
+            local_core::OcrVisionMode::parse(request.params.get("vision_mode"))
+                .map_err(InfraError::BadRequest)?;
+        }
         let task_id = Uuid::new_v4().to_string();
         let expires_at = Utc::now() + chrono::Duration::seconds(DEFAULT_UPLOAD_URL_TTL_SECS);
         let uploads = request
@@ -1247,17 +1254,12 @@ impl ControllerState {
                     .and_then(to_ref)?,
             },
             local_core::TaskKind::OcrRecognize => {
-                let pages = status
-                    .uploads
-                    .iter()
-                    .filter(|upload| upload.uploaded)
-                    .collect::<Vec<_>>();
-                if pages.is_empty() {
+                if !status.uploads.iter().any(|upload| upload.uploaded) {
                     return Err(InfraError::BadRequest(
                         "ocr.recognize requires an image upload".to_string(),
                     ));
                 }
-                let documents = ocr_task_documents(&pages, &status.params)?
+                let documents = ocr_task_documents(&status.uploads, &status.params)?
                     .into_iter()
                     .map(|group| {
                         group
@@ -2274,9 +2276,13 @@ async fn write_temp_image(
 /// else by `params.mode` (`document`: one document, `pages`: one per page),
 /// uploads in their order.
 fn ocr_task_documents<'a>(
-    pages: &[&'a TaskUploadSlot],
+    slots: &'a [TaskUploadSlot],
     params: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<Vec<&'a TaskUploadSlot>>> {
+    let pages = slots
+        .iter()
+        .filter(|slot| slot.uploaded)
+        .collect::<Vec<_>>();
     let Some(groups) = params.get("documents") else {
         let mode =
             local_core::OcrMode::parse(params.get("mode")).map_err(InfraError::BadRequest)?;
@@ -2292,9 +2298,11 @@ fn ocr_task_documents<'a>(
         .ok_or_else(|| bad("must be an array of page lists".to_string()))?;
     let find = |item: &serde_json::Value| -> Result<&'a TaskUploadSlot> {
         match item {
+            // The index of the file in create_task's list.
             serde_json::Value::Number(index) => index
                 .as_u64()
-                .and_then(|index| pages.get(index as usize).copied())
+                .and_then(|index| slots.get(index as usize))
+                .filter(|slot| slot.uploaded)
                 .ok_or_else(|| bad(format!("no uploaded file {index}"))),
             serde_json::Value::String(name) => pages
                 .iter()
@@ -2318,6 +2326,17 @@ fn ocr_task_documents<'a>(
         .collect::<Result<Vec<_>>>()?;
     if documents.is_empty() {
         return Err(bad("is empty".to_string()));
+    }
+    if let Some(page) = pages.iter().find(|page| {
+        !documents
+            .iter()
+            .flatten()
+            .any(|used| std::ptr::eq(*used, **page))
+    }) {
+        return Err(bad(format!(
+            "the uploaded file `{}` is in no document",
+            page.file_name
+        )));
     }
     Ok(documents)
 }

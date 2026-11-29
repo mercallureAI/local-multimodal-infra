@@ -69,11 +69,20 @@ PACKAGES = {
             "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
             "runtimes/win-x64/native/onnxruntime_providers_cuda.dll",
         ),
+        (
+            ("onnxruntime.dll", "00a206c08241370fdc363887428238fab1d926e9eef2539751c07c6e26059f01"),
+            ("onnxruntime_providers_shared.dll", "389a67bd9dd3a2647ad51392fce073a7886466344da43250ff24f9df89f8201c"),
+            ("onnxruntime_providers_cuda.dll", "198309952e14aefc28c155de035df3e8c10252defb49b65a65ab122362e9e293"),
+        ),
     ),
     ("Windows", "cpu"): Package(
         CPU_PACKAGE,
         CPU_SHA256,
         ("runtimes/win-x64/native/onnxruntime.dll", "runtimes/win-x64/native/onnxruntime_providers_shared.dll"),
+        (
+            ("onnxruntime.dll", "0c42dc4e278f0968fdf9ebf1b1e54a74c657a9942e70803e453c91993451cf4c"),
+            ("onnxruntime_providers_shared.dll", "e45d471ea2a842b268c51291b96d53568b0dae10807f43d1fb7dc0eb84e83723"),
+        ),
     ),
     ("Linux", "cuda"): Package(
         nuget("Microsoft.ML.OnnxRuntime.Gpu.Linux"),

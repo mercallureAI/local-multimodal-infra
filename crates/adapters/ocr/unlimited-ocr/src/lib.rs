@@ -40,7 +40,7 @@ use local_core::{
     OcrVisionMode,
 };
 use local_error::{InfraError, Result};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -158,8 +158,7 @@ struct GraphDecoder {
     rows: usize,
     capacity: usize,
     session: OrtSession,
-    /// The CUDA graph of the binding made last: every new binding (new cache
-    /// addresses) captures under a new id.
+    /// The CUDA graph of its binding (one per session: see `ensure_cache`).
     graph_id: i64,
 }
 
@@ -245,8 +244,8 @@ impl UnlimitedOcrAdapter {
         });
         let needs_cuda = |found: &str| {
             InfraError::Unsupported(format!(
-                "model `{}`: the int8 experts of {} are {NEEDS_CUDA} and cannot run on {found}; \
-                 use a CUDA worker or re-export with --expert-precision fp16",
+                "model `{}`: the quantized experts and custom ops of {} are {NEEDS_CUDA} and \
+                 cannot run on {found}; use a CUDA worker",
                 spec.id,
                 artifacts.root.display()
             ))
@@ -491,16 +490,44 @@ impl UnlimitedOcrAdapter {
             .collect::<Result<Vec<_>>>()?;
         let can_tile =
             |doc: usize| self.vision_tile.is_some() && grids[doc].iter().any(Option::is_some);
+        // A row's cache is at most what the longest base document takes:
+        // gundam prompts are several times longer, so a long document may not
+        // fit with tiles.
+        let runtime = &self.artifacts.manifest.runtime;
+        let max_region = self.prompt_region(&vec![
+            runtime.image_tokens_per_page;
+            settings.max_pages_per_document
+        ]);
+        let gundam_fits = (0..documents.len())
+            .map(|doc| {
+                self.prompt_region(&page_token_counts(runtime, &grids[doc], true)) <= max_region
+            })
+            .collect::<Vec<_>>();
+        if mode == OcrVisionMode::Gundam {
+            if let Some(doc) = gundam_fits.iter().position(|fits| !fits) {
+                return Err(InfraError::BadRequest(format!(
+                    "OCR document {doc} ({} pages) is too long to read with gundam tiles; use vision_mode base or split it",
+                    documents[doc].len()
+                )));
+            }
+        }
         let first_gundam = (0..documents.len())
             .map(|doc| match mode {
                 OcrVisionMode::Base => false,
                 OcrVisionMode::Gundam => true,
-                OcrVisionMode::Auto => documents[doc].len() == 1 && can_tile(doc),
+                OcrVisionMode::Auto => {
+                    documents[doc].len() == 1 && can_tile(doc) && gundam_fits[doc]
+                }
             })
             .collect::<Vec<_>>();
         // Auto mode: a base-mode loop sends the document to the gundam pass.
         let retry_on_loop = (0..documents.len())
-            .map(|doc| mode == OcrVisionMode::Auto && !first_gundam[doc] && can_tile(doc))
+            .map(|doc| {
+                mode == OcrVisionMode::Auto
+                    && !first_gundam[doc]
+                    && can_tile(doc)
+                    && gundam_fits[doc]
+            })
             .collect::<Vec<_>>();
 
         let started_all = Instant::now();
@@ -577,6 +604,18 @@ impl UnlimitedOcrAdapter {
         Ok(outputs)
     }
 
+    /// The cache block region (bucketed) of a prompt with these per-page
+    /// image token counts.
+    fn prompt_region(&self, page_tokens: &[usize]) -> usize {
+        let geometry = Geometry::from_runtime(&self.artifacts.manifest.runtime);
+        let prompt =
+            1 + page_tokens.len() + page_tokens.iter().sum::<usize>() + self.instruction.len();
+        bucket_region(
+            geometry.region([prompt.div_ceil(geometry.block) * geometry.block]),
+            geometry.min_blocks * geometry.block,
+        )
+    }
+
     /// Decodes the documents `which` (gundam ones with their tiles) in one
     /// batched cache. A loop in a document with `retry_on_loop` ends it with
     /// `retry` set; a loop elsewhere is cut out and its page closed.
@@ -592,18 +631,6 @@ impl UnlimitedOcrAdapter {
         let settings = self.settings;
         let runtime = self.artifacts.manifest.runtime.clone();
         let geometry = Geometry::from_runtime(&runtime);
-        let tile_grid = runtime.tiles.as_ref().map_or(0, |t| t.tile_grid);
-        let page_tokens = |doc: usize| {
-            grids[doc]
-                .iter()
-                .map(|grid| match grid {
-                    Some((w, h)) if gundam[doc] => {
-                        runtime.image_tokens_per_page + (tile_grid * w + 1) * tile_grid * h
-                    }
-                    _ => runtime.image_tokens_per_page,
-                })
-                .collect::<Vec<_>>()
-        };
         let mut sequences = which
             .iter()
             .map(|&doc| {
@@ -618,88 +645,111 @@ impl UnlimitedOcrAdapter {
                         runtime.ngram_window_page
                     },
                 };
-                Sequence::new(&runtime, &self.instruction, &page_tokens(doc), limits)
+                let counts = page_token_counts(&runtime, &grids[doc], gundam[doc]);
+                Sequence::new(&runtime, &self.instruction, &counts, limits)
             })
             .collect::<Vec<_>>();
-        let needed = geometry.region(sequences.iter().map(|s| s.block_region));
-        let region = bucket_region(needed, geometry.min_blocks * geometry.block);
-        let capacity = geometry.capacity(region);
-        let rows = bucket_rows(
-            which.len(),
-            settings
-                .max_batch
-                .min(settings.max_batch_slots / capacity)
-                .max(1),
-        );
-        self.ensure_cache(rows, capacity, &runtime)?;
-        timings.rows = timings.rows.max(rows);
-        timings.capacity = timings.capacity.max(capacity);
+        // Documents decode in groups of one cache size each, so one long
+        // document does not make every short one take its cache (and leave
+        // room for fewer rows).
+        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+        for (index, sequence) in sequences.iter().enumerate() {
+            let region = bucket_region(
+                geometry.region([sequence.block_region]),
+                geometry.min_blocks * geometry.block,
+            );
+            groups.entry(region).or_default().push(index);
+        }
 
         // Per sequence: where the repetition check starts, when it last ran,
         // and whether it ended on a loop to retry.
         let mut scan_from = vec![0usize; sequences.len()];
         let mut checked_at = vec![0usize; sequences.len()];
         let mut retry = vec![false; sequences.len()];
-        let mut pending = (0..sequences.len()).collect::<VecDeque<_>>();
-        let mut active: Vec<Option<usize>> = vec![None; rows];
-        loop {
-            for (row, slot) in active.iter_mut().enumerate() {
-                while slot.is_none() {
-                    let Some(index) = pending.pop_front() else {
-                        break;
-                    };
-                    let doc = which[index];
-                    let started = Instant::now();
-                    let features =
-                        self.page_features(&documents[doc], &grids[doc], gundam[doc], &runtime)?;
-                    timings.vision_ms += ms(started);
-                    let started = Instant::now();
-                    self.prefill_row(row, &mut sequences[index], &features, region, &runtime)?;
-                    timings.prefill_ms += ms(started);
-                    timings.prompt_tokens += sequences[index].prompt;
-                    if !sequences[index].done() {
-                        *slot = Some(index);
-                    }
-                }
-            }
-            if active.iter().all(Option::is_none) {
-                break;
-            }
-            let started = Instant::now();
-            self.decode_step(&active, &mut sequences, region, &runtime)?;
-            timings.decode_ms += ms(started);
-            timings.decode_steps += 1;
-            for slot in active.iter_mut() {
-                let Some(index) = *slot else { continue };
-                let sequence = &mut sequences[index];
-                let len = sequence.generated.len();
-                if !sequence.done() && len >= checked_at[index] + LOOP_CHECK_EVERY {
-                    checked_at[index] = len;
-                    let from = scan_from[index];
-                    if let Some(cut) =
-                        repetition::find_loop(&sequence.generated[from..], &self.token_classes)
-                    {
-                        let cut = from + cut;
-                        tracing::info!(
-                            model_id = %self.model_id,
-                            document = which[index],
-                            gundam = gundam[which[index]],
-                            generated = len,
-                            cut,
-                            retry = retry_on_loop[which[index]],
-                            "Unlimited-OCR decoding loop"
-                        );
-                        if retry_on_loop[which[index]] {
-                            retry[index] = true;
-                            sequence.finish = Some(Finish::Repetition);
-                        } else {
-                            sequence.cut_repetition(cut);
-                            scan_from[index] = len;
+        for (region, group) in groups {
+            let capacity = geometry.capacity(region);
+            let rows = bucket_rows(
+                group.len(),
+                settings
+                    .max_batch
+                    .min(settings.max_batch_slots / capacity)
+                    .max(1),
+            );
+            self.ensure_cache(rows, capacity, &runtime)?;
+            timings.rows = timings.rows.max(rows);
+            timings.capacity = timings.capacity.max(capacity);
+            let mut pending = group.into_iter().collect::<VecDeque<_>>();
+            let mut active: Vec<Option<usize>> = vec![None; rows];
+            loop {
+                for (row, slot) in active.iter_mut().enumerate() {
+                    while slot.is_none() {
+                        let Some(index) = pending.pop_front() else {
+                            break;
+                        };
+                        let doc = which[index];
+                        let started = Instant::now();
+                        let features = self.page_features(
+                            &documents[doc],
+                            &grids[doc],
+                            gundam[doc],
+                            &runtime,
+                        )?;
+                        timings.vision_ms += ms(started);
+                        let started = Instant::now();
+                        self.prefill_row(row, &mut sequences[index], &features, region, &runtime)?;
+                        timings.prefill_ms += ms(started);
+                        timings.prompt_tokens += sequences[index].prompt;
+                        if !sequences[index].done() {
+                            *slot = Some(index);
                         }
                     }
                 }
-                if sequence.done() {
-                    *slot = None;
+                if active.iter().all(Option::is_none) {
+                    break;
+                }
+                let started = Instant::now();
+                self.decode_step(&active, &mut sequences, region, &runtime)?;
+                timings.decode_ms += ms(started);
+                timings.decode_steps += 1;
+                for slot in active.iter_mut() {
+                    let Some(index) = *slot else { continue };
+                    let sequence = &mut sequences[index];
+                    let len = sequence.generated.len();
+                    if !sequence.done() && len >= checked_at[index] + LOOP_CHECK_EVERY {
+                        checked_at[index] = len;
+                        // The current page only: a page may repeat the one before
+                        // it, and a cut must not take a page marker with it.
+                        let page_start = sequence
+                            .generated
+                            .iter()
+                            .rposition(|&token| token == runtime.page_token_id)
+                            .map_or(0, |at| at + 1);
+                        let from = scan_from[index].max(page_start);
+                        if let Some(cut) =
+                            repetition::find_loop(&sequence.generated[from..], &self.token_classes)
+                        {
+                            let cut = from + cut;
+                            tracing::info!(
+                                model_id = %self.model_id,
+                                document = which[index],
+                                gundam = gundam[which[index]],
+                                generated = len,
+                                cut,
+                                retry = retry_on_loop[which[index]],
+                                "Unlimited-OCR decoding loop"
+                            );
+                            if retry_on_loop[which[index]] {
+                                retry[index] = true;
+                                sequence.finish = Some(Finish::Repetition);
+                            } else {
+                                sequence.cut_repetition(cut);
+                                scan_from[index] = len;
+                            }
+                        }
+                    }
+                    if sequence.done() {
+                        *slot = None;
+                    }
                 }
             }
         }
@@ -1057,6 +1107,13 @@ impl UnlimitedOcrAdapter {
         let decode = if self.settings.cuda_graph {
             let nblk = (capacity - runtime.ring) / runtime.block_size;
             let host_embeddings = self.embeddings.is_some();
+            // A session keeps every CUDA graph it captured until it is
+            // dropped, and a new binding (new cache addresses) needs a new
+            // graph: rather than piling graphs up in one session (~8 MB per
+            // cache change), the bucket gets a fresh session (~70 ms; the
+            // weights are shared). The old cache, and so its binding, is gone.
+            self.graph_decoders
+                .retain(|d| !(d.rows == rows && d.capacity == capacity));
             let decoder = self.graph_decoder(rows, capacity, nblk)?;
             decoder.graph_id += 1;
             let graph_id = decoder.graph_id;
@@ -1192,6 +1249,26 @@ fn load_llm(
 
 /// Rows of a cache: a power of two (the bucket of the decode session) for
 /// `documents`, within `limit` (max_batch and the slot budget).
+/// Each page's image token count: 273 in base mode, plus the tile features
+/// (10 per tile and row, a newline after each row) for a gundam page with a
+/// grid.
+fn page_token_counts(
+    runtime: &PackageRuntime,
+    grids: &[Option<(usize, usize)>],
+    gundam: bool,
+) -> Vec<usize> {
+    let tile_grid = runtime.tiles.as_ref().map_or(0, |t| t.tile_grid);
+    grids
+        .iter()
+        .map(|grid| match grid {
+            Some((w, h)) if gundam => {
+                runtime.image_tokens_per_page + (tile_grid * w + 1) * tile_grid * h
+            }
+            _ => runtime.image_tokens_per_page,
+        })
+        .collect()
+}
+
 fn bucket_rows(documents: usize, limit: usize) -> usize {
     let limit = limit.max(1);
     let floor = 1usize << (usize::BITS - 1 - limit.leading_zeros());

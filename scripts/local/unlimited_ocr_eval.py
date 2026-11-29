@@ -13,13 +13,15 @@ document, batched) and scores its output against the reference:
     python -m scripts.local.unlimited_ocr_eval --reference ref.json \\
         --package base=<dir> --package int4=<dir> [--json out.json]
 
-Results of earlier runs are cached in ``--cache`` (by package path), so a
-package is decoded once.
+Results of earlier runs are cached in ``--cache`` (by package path and the
+digest of its manifest), so a package is decoded once until it is exported
+again.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -92,7 +94,9 @@ def run_package(package: Path, reference: dict, max_batch: int, gundam: bool = F
         paths = [Path(p) for p in reference[name]["case"]["pages"]]
         pages = [pkg.page_features(p, gundam) for p in paths]
         ids, mask = prompt_ids(tokenizer, [count for _, count in pages])
-        if "prompt_token_ids" in reference[name] and ids != reference[name]["prompt_token_ids"]:
+        # The prompt matches only a reference made in the same mode.
+        same_mode = bool(reference[name]["case"].get("crop_mode")) == gundam
+        if same_mode and "prompt_token_ids" in reference[name] and ids != reference[name]["prompt_token_ids"]:
             raise RuntimeError(f"{name}: prompt differs from the reference's")
         docs.append((ids, mask, np.concatenate([f for f, _ in pages]), len(paths)))
     # The vision sessions are done: free their memory for the LLM sessions.
@@ -120,7 +124,9 @@ def main(argv: list[str] | None = None) -> int:
     results = {}
     for item in args.package:
         name, _, path = item.partition("=")
-        key = str(Path(path).resolve()) + ("#gundam" if args.gundam else "")
+        manifest = Path(path).resolve() / "manifest.json"
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()[:16]
+        key = f"{Path(path).resolve()}@{digest}" + ("#gundam" if args.gundam else "")
         if key not in cache:
             print(f"[eval] decoding {len(reference)} pages with {name} ({path})", flush=True)
             cache[key] = run_package(Path(path).resolve(), reference, args.max_batch, args.gundam)

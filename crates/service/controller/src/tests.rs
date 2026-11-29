@@ -1508,8 +1508,7 @@ fn ocr_task_uploads_group_into_documents() {
         path: None,
         uploaded_at: None,
     };
-    let uploads = [slot("a"), slot("b"), slot("c")];
-    let pages = uploads.iter().collect::<Vec<_>>();
+    let pages = [slot("a"), slot("b"), slot("c")];
     let names = |docs: Vec<Vec<&TaskUploadSlot>>| {
         docs.into_iter()
             .map(|doc| doc.into_iter().map(|s| s.slot.clone()).collect::<Vec<_>>())
@@ -1544,10 +1543,53 @@ fn ocr_task_uploads_group_into_documents() {
         serde_json::json!({"documents": [[]]}),
         serde_json::json!({"documents": []}),
         serde_json::json!({"mode": "book"}),
+        // `c` is uploaded but in no document.
+        serde_json::json!({"documents": [[0, 1]]}),
     ] {
         assert!(
             ocr_task_documents(&pages, &params(bad.clone())).is_err(),
             "{bad}"
         );
     }
+}
+
+#[test]
+fn ocr_task_document_indices_count_every_file() {
+    let slot = |name: &str, uploaded: bool| TaskUploadSlot {
+        slot: name.to_string(),
+        file_name: format!("{name}.png"),
+        mime: Some("image/png".to_string()),
+        role: Some("image".to_string()),
+        required: false,
+        upload_url: String::new(),
+        asset_uri: None,
+        expires_at: chrono::Utc::now(),
+        uploaded,
+        path: None,
+        uploaded_at: None,
+    };
+    // `b` was never uploaded: index 2 is still `c`, and index 1 is an error.
+    let slots = [slot("a", true), slot("b", false), slot("c", true)];
+    let params = |value: serde_json::Value| -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    };
+    let docs = ocr_task_documents(
+        &slots,
+        &params(serde_json::json!({"documents": [[0], [2]]})),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|doc| doc.into_iter().map(|s| s.slot.clone()).collect::<Vec<_>>())
+    .collect::<Vec<_>>();
+    assert_eq!(docs, [vec!["a"], vec!["c"]]);
+    assert!(ocr_task_documents(
+        &slots,
+        &params(serde_json::json!({"documents": [[0, 1], [2]]}))
+    )
+    .is_err());
+    // Without `documents`, only the uploaded files.
+    assert_eq!(
+        ocr_task_documents(&slots, &BTreeMap::new()).unwrap()[0].len(),
+        2
+    );
 }

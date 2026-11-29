@@ -200,8 +200,11 @@ impl StaticIoBinding {
         Ok(())
     }
 
-    /// Saves a device copy of the whole KV cache under `key`.
+    /// Saves a device copy of the whole KV cache under `key`. Not for a
+    /// binding over another session's KV store
+    /// (`create_static_binding_on_kv`), which holds no views of its own.
     pub fn save_kv(&mut self, key: &str) -> Result<()> {
+        self.ensure_owns_kv()?;
         let _gate = crate::gpu_shared();
         let mut copies = Vec::with_capacity(self.kv_views.len());
         for view in &self.kv_views {
@@ -229,12 +232,22 @@ impl StaticIoBinding {
         else {
             return Ok(false);
         };
+        self.ensure_owns_kv()?;
         let _gate = crate::gpu_shared();
         for (copy, view) in copies.iter().zip(self.kv_views.iter_mut()) {
             let target: &mut DynTensor = view;
             copy.copy_into(target).map_err(map_ort_err)?;
         }
         Ok(true)
+    }
+
+    fn ensure_owns_kv(&self) -> Result<()> {
+        if self.kv_views.is_empty() {
+            return Err(InfraError::Backend(
+                "this static binding has no KV views of its own to save or restore".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Drops every saved KV cache.

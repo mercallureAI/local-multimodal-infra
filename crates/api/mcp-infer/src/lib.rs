@@ -349,6 +349,16 @@ fn file_ref(value: &Value) -> Result<FileRef> {
 /// document, `pages`: a document per page), else one `image` (or the params
 /// themselves as the file).
 fn ocr_documents(params: &Value) -> Result<(Option<FileRef>, Vec<OcrDocument>)> {
+    let given = ["documents", "images", "image"]
+        .into_iter()
+        .filter(|key| params.get(*key).is_some())
+        .collect::<Vec<_>>();
+    if given.len() > 1 {
+        return Err(InfraError::BadRequest(format!(
+            "ocr_recognize takes one of documents, images or image, not {}",
+            given.join(" and ")
+        )));
+    }
     let pages = |value: &Value, what: &str| -> Result<Vec<FileRef>> {
         value
             .as_array()
@@ -654,6 +664,10 @@ mod tests {
         assert_eq!(paths(&docs[1]), ["c.png"]);
         assert!(ocr_documents(&json!({ "documents": [[]] })).is_err());
         assert!(ocr_documents(&json!({ "images": [page("a.png")], "mode": "x" })).is_err());
+        // One of documents, images or image.
+        assert!(
+            ocr_documents(&json!({ "image": page("a.png"), "images": [page("b.png")] })).is_err()
+        );
     }
 
     #[tokio::test]
