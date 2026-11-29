@@ -78,6 +78,10 @@ async fn main() -> Result<()> {
         "qwen3-asr-0.6b-onnx",
         // Renamed: its spec now goes by the current id.
         "sensevoice-small-fp16-onnx",
+        // Unlimited-OCR v1: replaced by unlimited-ocr-2-onnx (another package
+        // format, so not a rename). Left registered, the worker picked it for
+        // ocr.recognize requests that named no model, and failed to load it.
+        "unlimited-ocr-onnx",
     ])?;
     store.seed_models(local_registry::default_catalog(&layout.model_dir))?;
     store.seed_models(local_registry::load_yaml_specs(&layout.providers_conf_dir)?)?;

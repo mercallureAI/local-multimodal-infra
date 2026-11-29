@@ -53,7 +53,7 @@ pub(super) async fn realtime(
     {
         return error(StatusCode::BAD_REQUEST, format!("bad model id {model:?}"));
     }
-    let (worker_url, worker_token) = match state
+    let (worker_url, worker_token, _) = match state
         .select_worker(Some(&model), local_core::TaskKind::VoiceRealtime)
         .await
     {

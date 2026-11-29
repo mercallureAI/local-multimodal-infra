@@ -399,12 +399,13 @@ impl ControllerState {
         Ok(())
     }
 
-    /// The worker that serves `task`'s model: its base URL and session token.
+    /// The worker that serves `task`'s model: its base URL and session token,
+    /// and the model (chosen here when the task names none).
     async fn select_worker(
         &self,
         model_id: Option<&str>,
         kind: local_core::TaskKind,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, String)> {
         let models = if let Some(model_id) = model_id {
             let model = self.registry.get(model_id).await.ok_or_else(|| {
                 InfraError::ModelNotConfigured {
@@ -456,6 +457,7 @@ impl ControllerState {
                 .trim_end_matches('/')
                 .to_string(),
             worker_token,
+            model.id,
         ))
     }
 
@@ -470,9 +472,11 @@ impl ControllerState {
         if let Some(store) = &self.store {
             store.record_job_state(&task, JobState::Queued, None, None)?;
         }
-        let (worker_base_url, worker_token) = self
+        let (worker_base_url, worker_token, model_id) = self
             .select_worker(task.model_id.as_deref(), task.kind)
             .await?;
+        // The worker runs the model chosen here, not one of its own choosing.
+        task.model_id.get_or_insert(model_id);
         if let Some(store) = &self.store {
             store.record_job_state(&task, JobState::Running, None, None)?;
         }
@@ -584,9 +588,11 @@ impl ControllerState {
         if let Some(store) = store {
             store.record_job_state(&task, JobState::Queued, None, None)?;
         }
-        let (worker_base_url, worker_token) = self
+        let (worker_base_url, worker_token, model_id) = self
             .select_worker(task.model_id.as_deref(), task.kind)
             .await?;
+        // The worker runs the model chosen here, not one of its own choosing.
+        task.model_id.get_or_insert(model_id);
         let schedule_ms = total_started.elapsed().as_millis() as u64;
         if let Some(store) = store {
             store.record_job_state(&task, JobState::Running, None, None)?;

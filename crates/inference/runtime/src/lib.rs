@@ -624,11 +624,14 @@ impl RuntimeManager {
             }
             return Ok(spec);
         }
+        // The controller names the model it chose; on its own (a direct
+        // call), the same choice: the first by id.
         self.specs
             .values()
-            .find(|spec| {
+            .filter(|spec| {
                 spec.enabled && spec.task_kinds.contains(&task.kind) && spec.auto_selectable()
             })
+            .min_by(|a, b| a.id.cmp(&b.id))
             .cloned()
             .ok_or_else(|| InfraError::ModelNotConfigured {
                 model_id: "<auto>".to_string(),
@@ -1801,6 +1804,24 @@ mod tests {
         // The evicted slots stay (empty) and reload on their next request.
         let loaded = runtime.loaded_models().await;
         assert!(!loaded.contains(&"old".to_string()) && loaded.contains(&"busy".to_string()));
+    }
+
+    #[test]
+    fn a_task_without_a_model_gets_the_first_by_id() {
+        let spec = |id: &str| test_spec(id, AdapterKind::Yolo, true, PathBuf::from("unused"));
+        let specs = ["zeta", "alpha", "mid"].map(spec).to_vec();
+        let task = InferenceTask::new(
+            TaskKind::ObjectDetect,
+            None,
+            InferenceInput::ObjectDetect {
+                image: FileRef::local("/tmp/x.jpg"),
+            },
+        );
+        for _ in 0..20 {
+            // A new map each time: HashMap order differs between instances.
+            let runtime = RuntimeManager::new(specs.clone(), RuntimeManagerConfig::default());
+            assert_eq!(runtime.resolve_spec(&task).unwrap().id, "alpha");
+        }
     }
 
     #[test]

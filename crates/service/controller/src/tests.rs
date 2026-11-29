@@ -1724,3 +1724,66 @@ async fn one_file_task_kinds_refuse_more_files_and_take_max_side() {
     }
     cleanup_test_controller(&controller);
 }
+
+/// A task that names no model goes to the worker with the model the
+/// controller chose: the worker used to pick its own, and with a stale
+/// registration of the old OCR model it picked that one and failed.
+#[tokio::test]
+async fn auto_selected_model_is_named_in_the_forwarded_task() {
+    let seen = Arc::new(Mutex::new(Vec::<InferenceTask>::new()));
+    let app = Router::new()
+        .route("/internal/infer", post(capture_worker_task))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake worker");
+    let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("fake worker serve");
+    });
+    let model = |id: &str| ModelSpec {
+        id: id.to_string(),
+        ..test_model()
+    };
+    let controller = ControllerState::new_with_options(
+        ModelRegistry::from_models(vec![model("b-detector"), model("a-detector")]),
+        None,
+        ControllerOptions {
+            data_dir: std::env::temp_dir().join(format!(
+                "local-controller-test-{}",
+                Uuid::new_v4().as_simple()
+            )),
+            asset_cleanup_interval: None,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            ..ControllerOptions::default()
+        },
+    );
+    controller
+        .register_worker(WorkerRegistration {
+            node_id: "fake-worker".to_string(),
+            base_url,
+            registration_token: None,
+            supported_backends: vec![BackendKind::Ort],
+            supported_adapters: vec![AdapterKind::Yolo],
+            resources: ResourceSnapshot {
+                cpu_cores: 4,
+                total_ram_mb: 8192,
+                used_ram_mb: 1024,
+                devices: DeviceSpec::default(),
+                captured_at: Utc::now(),
+            },
+        })
+        .await
+        .expect("register worker");
+    let task = InferenceTask::new(
+        TaskKind::ObjectDetect,
+        None,
+        InferenceInput::ObjectDetect {
+            image: FileRef::local("/tmp/x.jpg"),
+        },
+    );
+    let _ = controller.forward_to_worker_as(task, true).await;
+    let seen = seen.lock().expect("seen lock");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].model_id.as_deref(), Some("a-detector"));
+}
