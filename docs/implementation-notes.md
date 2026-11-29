@@ -30,22 +30,27 @@ Run `python -m scripts.local.benchmark_text_embeddings` with the CPU and CUDA re
 
 ### Container images (Nix) and ORT binary compatibility
 
-The images are flake outputs built with Nix (`dockerTools.streamLayeredImage`),
-not Dockerfiles: `image-cpu` (`local-multimodal-infra:local`: controller and
-worker, CPU) and `image-cuda` (`local-multimodal-infra:nvidia-cuda13`: the
-worker with `--features cuda`). `python -m scripts.local.build_images` builds
-them and pipes them into `docker load`; on a host without Nix it runs the build
-in the official `nixos/nix` container (store kept in the Docker volume
-`lmi-nix-store`), on a copy of the checkout. Every input is pinned by the flake
-lock and the NuGet digests, so the same commit gives the same images; nothing
-is downloaded from apt, rustup or GitHub. The Compose files only run the images
-(`pull_policy: never`). Only the worker of `docker-compose-nvidia.yml` asks for
+`Dockerfile` (`local-multimodal-infra:local`: controller and worker, CPU) and
+`Dockerfile.nvidia` (`local-multimodal-infra:nvidia-cuda13`: the worker with
+`--features cuda`) build with Nix: their builder stage is the official
+`nixos/nix` image (pinned by digest), which builds the flake's `.#rootfs-cpu` /
+`.#rootfs-cuda` and copies it with its closure (`nix-store -qR`) into a
+`FROM scratch` image. The containers therefore run on Nix's glibc and libraries
+only. Every input is pinned by `flake.lock`, `Cargo.lock` and the NuGet
+digests; nothing comes from apt, rustup or GitHub. The builder copies the
+inputs in steps (flake, then `Cargo.lock`, then the sources), so a code change
+reuses the Docker layers holding nixpkgs, ONNX Runtime, CUDA and the vendored
+crates and only compiles the workspace again. `NIX_SUBSTITUTERS` adds binary
+caches; cache.nixos-cuda.org is always on (CUDA and cuDNN are unfree, so
+cache.nixos.org has no builds of them). Only the worker of `docker-compose-nvidia.yml` asks for
 the GPU (Compose `gpus`, Docker Compose 2.30.0 or newer); it is constrained to
 Linux x86_64, the target of the official CUDA build.
 
-Layout, as the Compose files expect: binaries in `/usr/local/bin`, model specs
-in `/app/configs`, working directory `/app`, `/app/workdir` mounted; no shell,
-no package manager. ONNX Runtime comes from the official NuGet packages:
+Layout, as the Compose files expect: binaries in `/usr/local/bin`, ONNX
+Runtime linked into `/usr/local/lib` (`ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so`),
+model specs in `/app/configs`, working directory `/app`, `/app/workdir`
+mounted; no package manager, and no shell except in the CUDA image (the
+worker wrapper below). ONNX Runtime comes from the official NuGet packages:
 `Microsoft.ML.OnnxRuntime` 1.31.0 (CPU, SHA-256
 `7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b`) and
 `Microsoft.ML.OnnxRuntime.Gpu.Linux` 1.31.0 (the CUDA 13 build, built with
@@ -55,7 +60,7 @@ nuspec names commit `402979ac1bef89dcd55add41eaa7277c407599eb`), the
 `runtimes/linux-x64/native` libraries patched (autoPatchelf) to load Nix's
 libstdc++ and, for the CUDA provider, CUDA 13.0 cuBLAS 13 / cuRAND 10 / cudart
 13 and cuDNN 9.27 from nixpkgs (on its runpath; cuDNN is loaded with dlopen).
-`ORT_DYLIB_PATH` points at the store path. The CUDA provider carries kernels
+The CUDA provider carries kernels
 for sm_75 to sm_120. ONNX Runtime's CUDA EP documentation states that CUDA
 builds are compatible within their major family while cuDNN major versions
 must match. The `nix develop` shell uses the same ONNX Runtime package.
@@ -67,7 +72,8 @@ Nix's loader does not read; so the image's `/usr/local/bin/worker` is a small
 wrapper that puts those directories on `LD_LIBRARY_PATH`. Without it the CUDA
 probe fails and every model silently runs on the CPU. Verified 2026-11-29 on an
 RTX 4090 (NixOS host, CDI `--device nvidia.com/gpu=all`): the whole smoke suite
-(`--tests all`) against the two images, every model on the CUDA provider.
+(`--tests all`) against the two images, every model on the CUDA provider (with
+the images built by `docker compose -f docker-compose-nvidia.yml build`).
 
 Evidence:
 

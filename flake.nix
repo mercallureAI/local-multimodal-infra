@@ -1,5 +1,5 @@
 {
-  description = "local-multimodal-infra: development shells and container images (Linux x86_64)";
+  description = "local-multimodal-infra: development shells and the container root file systems (Linux x86_64)";
 
   # Same nixpkgs commit as the workstation's NixOS config, so everything comes
   # from the local store or the binary cache.
@@ -101,29 +101,20 @@
       servicesCpu = services { cudaWorker = false; };
       workerCuda = services { cudaWorker = true; };
 
-      # Container images, laid out as docker-compose*.yml expect: binaries in
-      # /usr/local/bin, specs in /app/configs, models mounted at
-      # /app/workdir. `nix build .#image-cpu && ./result | docker load`.
-      appFiles = bins: pkgs.runCommand "lmi-app-files" { } ''
-        mkdir -p $out/app/workdir/models $out/usr/local/bin
+      # The containers' root file systems: Dockerfile / Dockerfile.nvidia build
+      # one of these in nixos/nix and copy it, with its Nix closure, into an
+      # empty image, laid out as docker-compose*.yml expect: binaries in
+      # /usr/local/bin, ONNX Runtime in /usr/local/lib (ORT_DYLIB_PATH), specs
+      # in /app/configs, models mounted at /app/workdir.
+      rootfs = { bins, ort }: pkgs.runCommand "lmi-rootfs" { } ''
+        mkdir -p $out/app/workdir/models $out/usr/local/bin $out/usr/local/lib $out/etc/ssl/certs
         cp -r ${./configs} $out/app/configs
         for bin in ${bins}/bin/*; do ln -s $bin $out/usr/local/bin/; done
+        # All of them: ONNX Runtime looks for its providers beside itself.
+        for lib in ${ort}/lib/*; do ln -s $lib $out/usr/local/lib/; done
+        ln -s ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $out/etc/ssl/certs/ca-bundle.crt
       '';
-      image = { tag, bins, ort, extraEnv ? [ ] }: pkgs.dockerTools.streamLayeredImage {
-        name = "local-multimodal-infra";
-        inherit tag;
-        contents = [ (appFiles bins) pkgs.cacert ];
-        fakeRootCommands = "mkdir -p tmp && chmod 1777 tmp";
-        config = {
-          WorkingDir = "/app";
-          Env = [
-            "ORT_DYLIB_PATH=${ort}/lib/libonnxruntime.so"
-            "RUST_LOG=info"
-            "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-          ] ++ extraEnv;
-        };
-      };
-      imageCpu = image { tag = "local"; bins = servicesCpu; ort = ortCpu; };
+      rootfsCpu = rootfs { bins = servicesCpu; ort = ortCpu; };
       # The NVIDIA container runtime mounts the driver's libraries
       # (libcuda.so.1) into /usr/lib/x86_64-linux-gnu or /usr/lib64, or, with
       # CDI on a NixOS host, into $NVIDIA_CTK_LIBCUDA_DIR, and writes an
@@ -133,12 +124,7 @@
         export LD_LIBRARY_PATH="''${NVIDIA_CTK_LIBCUDA_DIR:+$NVIDIA_CTK_LIBCUDA_DIR:}/usr/lib/x86_64-linux-gnu:/usr/lib64''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         exec ${workerCuda}/bin/worker "$@"
       '';
-      imageCuda = image {
-        tag = "nvidia-cuda13";
-        bins = workerCudaWrapped;
-        ort = ortCuda;
-        extraEnv = [ "NVIDIA_DRIVER_CAPABILITIES=compute,utility" ];
-      };
+      rootfsCuda = rootfs { bins = workerCudaWrapped; ort = ortCuda; };
 
       common = with pkgs; [
         rustc
@@ -165,10 +151,12 @@
       packages.${system} = {
         onnxruntime-cpu = ortCpu;
         onnxruntime-cuda = ortCuda;
+        # The vendored crates (from Cargo.lock alone): a Docker layer of its own.
+        cargo-deps = servicesCpu.cargoDeps;
         services = servicesCpu;
         worker-cuda = workerCuda;
-        image-cpu = imageCpu;
-        image-cuda = imageCuda;
+        rootfs-cpu = rootfsCpu;
+        rootfs-cuda = rootfsCuda;
         default = servicesCpu;
       };
 

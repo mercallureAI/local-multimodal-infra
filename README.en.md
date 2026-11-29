@@ -88,17 +88,17 @@ fallback and overriding a model's config: [models](docs/models/README.md).
 ```bash
 cp .env.example .env    # replace the placeholder tokens
 
-python3 -m scripts.local.build_images --image cpu && docker compose up -d          # CPU
-python3 -m scripts.local.build_images && docker compose -f docker-compose-nvidia.yml up -d   # or NVIDIA GPU
+docker compose up -d --build                                    # CPU
+docker compose -f docker-compose-nvidia.yml up -d --build       # or NVIDIA GPU
 
 curl --fail http://127.0.0.1:17890/health
 ```
 
 The NVIDIA stack needs Linux x86_64, a driver for CUDA 13 (580+), the NVIDIA
 Container Toolkit and Compose 2.30+; only the worker gets the GPU (CUDA 13.0 +
-cuDNN 9), the controller is the CPU image. The images are built with Nix
-(`flake.nix`, no Dockerfiles); without Nix on the host, `build_images` builds
-them in the official `nixos/nix` container. Models are not baked into the
+cuDNN 9), the controller is the CPU image. The Dockerfiles build the images
+with Nix (`flake.nix`) in the official `nixos/nix` image; the images hold only
+Nix's build output, and the host needs only Docker. Models are not baked into the
 images; they live in `./workdir/models`.
 
 Download a model:

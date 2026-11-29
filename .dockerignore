@@ -1,0 +1,13 @@
+.git/
+.pa/
+target/
+.venv*/
+result*
+workdir/
+docs/init/
+.env
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+*.pdb
+*.rlib

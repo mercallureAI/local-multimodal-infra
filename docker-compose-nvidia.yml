@@ -1,11 +1,25 @@
-# The images are built with Nix (flake.nix), not by Compose:
-#   python -m scripts.local.build_images
-# (in the nixos/nix container when the host has no Nix).
+# Dockerfile / Dockerfile.nvidia build the images with Nix (flake.nix) in
+# nixos/nix.
+x-proxy-build-args: &proxy-build-args
+  HTTP_PROXY: ${HTTP_PROXY:-}
+  HTTPS_PROXY: ${HTTPS_PROXY:-}
+  ALL_PROXY: ${ALL_PROXY:-}
+  NO_PROXY: ${NO_PROXY:-}
+  http_proxy: ${http_proxy:-}
+  https_proxy: ${https_proxy:-}
+  all_proxy: ${all_proxy:-}
+  no_proxy: ${no_proxy:-}
+  # Extra Nix binary caches (space-separated URLs).
+  NIX_SUBSTITUTERS: ${NIX_SUBSTITUTERS:-}
 
 services:
   controller:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+      args: *proxy-build-args
     image: local-multimodal-infra:local
-    pull_policy: never
     volumes:
       - ./workdir:/app/workdir
     environment:
@@ -30,8 +44,12 @@ services:
   worker:
     # The ONNX Runtime CUDA 13 build targets Linux x86_64.
     platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.nvidia
+      network: host
+      args: *proxy-build-args
     image: local-multimodal-infra:nvidia-cuda13
-    pull_policy: never
     deploy:
       resources:
         reservations:

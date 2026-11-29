@@ -80,13 +80,13 @@
 ```bash
 cp .env.example .env    # 替换其中的占位 token
 
-python3 -m scripts.local.build_images --image cpu && docker compose up -d          # CPU
-python3 -m scripts.local.build_images && docker compose -f docker-compose-nvidia.yml up -d   # 或 NVIDIA GPU
+docker compose up -d --build                                    # CPU
+docker compose -f docker-compose-nvidia.yml up -d --build       # 或 NVIDIA GPU
 
 curl --fail http://127.0.0.1:17890/health
 ```
 
-NVIDIA 版需要 Linux x86_64、支持 CUDA 13 的驱动（580 及以上）、NVIDIA Container Toolkit 和 Compose 2.30+；只有 worker 使用 GPU（CUDA 13.0 + cuDNN 9），controller 用 CPU 镜像。镜像用 Nix 构建（`flake.nix`，没有 Dockerfile）；宿主机没装 Nix 时，`build_images` 会在官方 `nixos/nix` 容器里构建。模型不打进镜像，放在 `./workdir/models`。
+NVIDIA 版需要 Linux x86_64、支持 CUDA 13 的驱动（580 及以上）、NVIDIA Container Toolkit 和 Compose 2.30+；只有 worker 使用 GPU（CUDA 13.0 + cuDNN 9），controller 用 CPU 镜像。Dockerfile 在官方 `nixos/nix` 镜像里用 Nix 构建（`flake.nix`），镜像只含 Nix 产物，宿主机只需要 Docker。模型不打进镜像，放在 `./workdir/models`。
 
 下载一个模型：
 

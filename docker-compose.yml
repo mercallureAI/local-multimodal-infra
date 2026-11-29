@@ -1,9 +1,21 @@
-# The images are built with Nix (flake.nix), not by Compose:
-#   python -m scripts.local.build_images --image cpu
-# (in the nixos/nix container when the host has no Nix).
+# Dockerfile builds the image with Nix (flake.nix) in nixos/nix.
 x-local-service: &local-service
+  build:
+    context: .
+    dockerfile: Dockerfile
+    network: host
+    args:
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      all_proxy: ${all_proxy:-}
+      no_proxy: ${no_proxy:-}
+      # Extra Nix binary caches (space-separated URLs).
+      NIX_SUBSTITUTERS: ${NIX_SUBSTITUTERS:-}
   image: local-multimodal-infra:local
-  pull_policy: never
   volumes:
     # Persists runtime data/db/uploads and the explicit model artifact directory.
     - ./workdir:/app/workdir

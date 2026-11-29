@@ -24,18 +24,19 @@ Replace the placeholders in `.env`:
 | `LOCAL_MCP_INFER_TOKENS` | comma-separated inference tokens; empty = inference is unauthenticated |
 | `LOCAL_PUBLIC_BASE_URL` | the controller URL clients see, used in upload URLs |
 
-The images are built with Nix from `flake.nix` (no Dockerfiles), then run by
-Compose. `scripts/local/build_images.py` builds them and loads them into
-Docker; on a host without Nix it builds in the official `nixos/nix` container
-(the first build downloads a few GB into the Docker volume `lmi-nix-store`;
-`--substituters <cache URL>` adds a closer binary cache, and HTTP(S)_PROXY is
-passed through).
+The Dockerfiles build the images with Nix: in the official `nixos/nix`
+image they build the flake's root file system (`.#rootfs-cpu` /
+`.#rootfs-cuda`) and copy it with its Nix closure into an empty image, so the
+containers run on Nix's libraries alone (no distribution, no shell). The host
+needs only Docker. The first build downloads a few GB (nixpkgs, CUDA, crates);
+the Compose files pass HTTP(S)_PROXY through, and `NIX_SUBSTITUTERS`
+(space-separated URLs) adds closer binary caches, e.g.
+`NIX_SUBSTITUTERS=https://mirror.sjtu.edu.cn/nix-channels/store`.
 
 CPU:
 
 ```bash
-python3 -m scripts.local.build_images --image cpu
-docker compose up -d
+docker compose up -d --build
 curl --fail http://127.0.0.1:17890/health
 ```
 
@@ -43,13 +44,8 @@ NVIDIA GPU (Linux x86_64; NVIDIA driver for CUDA 13 (580+), NVIDIA Container Too
 Compose 2.30+). Only the worker gets the GPU; the controller is the CPU image:
 
 ```bash
-python3 -m scripts.local.build_images          # both images
-docker compose -f docker-compose-nvidia.yml up -d
+docker compose -f docker-compose-nvidia.yml up -d --build
 ```
-
-With Nix on the host the same images are `nix build .#image-cpu` /
-`.#image-cuda`; each result is a script that writes the image:
-`./result | docker load`.
 
 `/health` says the services are up, not that a model runs on the GPU: the
 worker's `lazy loading model` log line shows the providers a model uses.
@@ -100,8 +96,9 @@ an audio-only worker is `--no-default-features --features audio,cuda`.
 ### Nix (NixOS / Linux x86_64)
 
 `flake.nix` has two shells (nixpkgs pinned to the workstation's commit), the
-container images (above) and their parts (`.#onnxruntime-cuda`,
-`.#onnxruntime-cpu`, `.#services`, `.#worker-cuda`):
+containers' root file systems (`.#rootfs-cpu`, `.#rootfs-cuda`, built by the
+Dockerfiles) and their parts (`.#onnxruntime-cuda`, `.#onnxruntime-cpu`,
+`.#services`, `.#worker-cuda`):
 
 ```bash
 nix develop              # Rust 1.99, Python 3.11 + uv, CUDA 13.0 + cuDNN 9.27 on LD_LIBRARY_PATH,
